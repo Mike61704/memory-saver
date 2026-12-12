@@ -1,6 +1,6 @@
 # Memory Saver — Blueprint
 
-Status: DRAFT for Mike's review. No code yet.
+Status: v1 — UI direction LOCKED by Mike to docs/mockups/ (states.png + mockups.html). No code yet.
 
 ## What it is
 
@@ -14,6 +14,10 @@ by closing idle, low-priority background programs with one click.
 - **One button: "Free up."** Click it → the bar visibly drops and the number
   updates to show how much was actually reclaimed.
 - That's the whole UI. Details live behind right-click, not on the face.
+- **Design reference (locked 12-12):** `docs/mockups/mockups.html` — state A resting window,
+  state B post-free bar drop with ghost outline of the old level and a "−6.8 GB freed"
+  pill, state C Preview list (Ready to close + Sacred rows). Dark charcoal #1b1d22,
+  green-amber usage gradient, blue Free up button, Segoe UI. egui should match these.
 
 ## Core logic (three tiers)
 
