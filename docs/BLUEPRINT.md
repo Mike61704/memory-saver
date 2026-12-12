@@ -106,6 +106,36 @@ Seeded from Mike's actual fleet, matched by process name AND parent-chain:
 3. Should the app itself be invisible in its own process list (obviously sacred)?
 
 
+## Architecture sketch v1
+
+Two processes, deliberately split:
+
+- **`saverd` (background core, no UI).** A small Rust service that samples every
+  process once per second (CPU delta via `GetProcessTimes`, window state,
+  foreground changes), maintains the rolling five-minute CPU average and
+  last-focus timestamps, classifies into sacred / killable-idle / gray, keeps a
+  decision log, and executes close requests. Owns all Windows API contact
+  (`windows` crate). Started on logon; restart-safe (state rebuilt from samples
+  in under five minutes, sacred list is durable on disk).
+- **`memory-saver-ui` (egui window).** Dumb and pretty: reads current consumed
+  RAM + the classifier's ranked list over a local named pipe / shared memory,
+  renders mockup state A/B/C, sends "free up" and right-click commands to the
+  daemon. The UI can die anytime; freeing keeps working (and vice versa).
+
+Why split: the sampler needs uptime the window doesn't have, tray-minimize
+never pauses classification, and the risky Win32 surface stays in one auditable
+binary. Milestone M1 is just the UI reading RAM directly — daemon arrives at M3.
+
+Data flow: sampler ring buffer (per-process, 5 min) → classifier (rules from
+requirements pass) → ranked candidates → pipe → UI. Reverse: commands
+(free-up, sacred-toggle, preview) → daemon → close sequence → measured delta →
+bar-drop animation.
+
+Memory metric of record: **private bytes** per process (`GetProcessMemoryInfo`),
+summed against GlobalMemoryStatusEx consumed for the bar — honest, matches what
+closing actually reclaims.
+
+
 ## Milestones
 
 1. **M1 — Watcher.** Small always-on-top-ish window, live consumed-GB bar. No actions. Just reads RAM correctly.
