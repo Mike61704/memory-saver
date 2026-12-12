@@ -94,16 +94,21 @@ Seeded from Mike's actual fleet, matched by process name AND parent-chain:
 
 ### Free-up run rules
 
+- Memory Saver's own processes are filtered out of every list entirely (locked 12-12).
 - Only killable-idle tier, sorted biggest-memory-first (max GB per click).
 - Skip anything that would free under 0.5 GB unless Mike opts in (no churn for pennies).
 - Every decision logged: closed / skipped-busy / skipped-sacred / refused-close, with GB.
 - Cap per run: close at most 12 apps (sane undo surface).
 
-### Open questions for Mike (this pass)
+### Decisions locked (12-12, Mike via voice)
 
-1. Ten-minute no-focus window + five-minute CPU window — too twitchy, too slow?
-2. Default sacred list above — anything missing from your fleet? (GoDot editor? Plex/backup jobs?)
-3. Should the app itself be invisible in its own process list (obviously sacred)?
+1. **Ten-minute no-focus window: approved as-is.** Five-minute CPU smoothing too.
+2. **Default sacred list: approved**, with the right-click "sacred this" manager
+   toggle as the standing escape hatch for anything not seeded (GoDot, backup
+   jobs, whatever shows up later).
+3. **Self-invisibility: yes.** Memory Saver's own processes (`saverd` + UI) never
+   appear in its process list or Preview — implicitly sacred, can't be marked,
+   can't be closed by itself.
 
 
 ## Architecture sketch v1
