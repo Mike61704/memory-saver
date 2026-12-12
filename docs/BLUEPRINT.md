@@ -55,6 +55,57 @@ by closing idle, low-priority background programs with one click.
   the drop is just a lerped value). Alternative if we want fancier polish:
   Slint. Decision deferred; egui until it isn't pretty enough.
 
+
+## Requirements pass v1 — idle rules & sacred list (draft for Mike)
+
+### Idle detection (all signals AND-ed; a process is "idle" only if ALL hold)
+
+- **No user focus.** Not the foreground window, and hasn't been foreground in
+  the last 10 minutes (tracked via `GetForegroundWindow` + last-focus timestamp).
+- **Low CPU.** Average under two percent over a rolling five-minute window.
+  Spikes are smoothed; a burst doesn't reset idle, only sustained activity does.
+- **No visible window OR minimized.** A process with a normal/restored window on
+  screen is never idle. Minimized-to-tray counts as idle-capable.
+- **No pending dialog.** Skip any process owning a modal/message box (update
+  prompt waiting on Mike must not get closed into oblivion).
+- **NOT network.** Deliberately excluded — updaters and sync clients chatter
+  forever; network activity is noise, not activity.
+- **Unsaved-work guard.** Before closing, send the graceful close request first;
+  if the app refuses to die within five seconds (save dialog appeared), give up
+  on it and mark it gray-zone for this run. We never force-kill past a save prompt.
+
+### Sacred list — default deny-list of targets (never auto-closed)
+
+Seeded from Mike's actual fleet, matched by process name AND parent-chain:
+
+| Tier | Matches | Why |
+|---|---|---|
+| Sacred | `strata*`, `llama*`, anything under the lane dirs (`C:\AI\lane27b`, `C:\AI\llama2070`), ComfyUI/`python.exe` whose command line contains a GPU-serving flag | model lanes; a restart costs minutes + VRAM churn |
+| Sacred | VM worker processes (`vnc-vm\*`, `vm_drive.py` parents, hypervisor guests) | RBFCU work VM handshake must not be broken |
+| Sacred | Hermes gateway/voice stack (`main.py gateway`, voice engines on 8400/8411/8413/8414), `Hermes.exe` desktop | the app running the show |
+| Sacred | audio/mic chain (voice node, Scarlett stack) | live-voice input dies silently otherwise |
+| System floor | every process owned by SERVICES / Session 0 / protected system PIDs (csrss, wininit, smss, services, svchost-under-system) | never a target, period |
+| Gray zone | browsers with more than N tabs open, office apps with modified docs, anything with unsaved-work risk | listed in Preview, needs Mike's hand-pick |
+
+- **Mike owns the list.** Right-click any process → "sacred this" / "unmark".
+  Stored as plain-text TOML (`sacred.toml`) in the app data dir, human-editable,
+  patterns by name or path prefix. Sacred beats everything: no rule may close a
+  sacred match even if it looks idle.
+
+### Free-up run rules
+
+- Only killable-idle tier, sorted biggest-memory-first (max GB per click).
+- Skip anything that would free under 0.5 GB unless Mike opts in (no churn for pennies).
+- Every decision logged: closed / skipped-busy / skipped-sacred / refused-close, with GB.
+- Cap per run: close at most 12 apps (sane undo surface).
+
+### Open questions for Mike (this pass)
+
+1. Ten-minute no-focus window + five-minute CPU window — too twitchy, too slow?
+2. Default sacred list above — anything missing from your fleet? (GoDot editor? Plex/backup jobs?)
+3. Should the app itself be invisible in its own process list (obviously sacred)?
+
+
 ## Milestones
 
 1. **M1 — Watcher.** Small always-on-top-ish window, live consumed-GB bar. No actions. Just reads RAM correctly.
@@ -65,7 +116,7 @@ by closing idle, low-priority background programs with one click.
 
 Auto-freer (scheduled/idle-triggered) is explicitly **out of scope** until M5 has earned its keep.
 
-## Open questions for Mike
+## UI open questions (answered 12-12)
 
 - Bar = consumed vs. available? (Mike said "gigabytes consumed" — confirm the bar fills as it's used, drops when freed.)
 - Minimum reclaim threshold: skip closing apps that free less than ~0.5 GB? (Avoids churn for pennies.)
