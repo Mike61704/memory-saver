@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = "0.31"      # egui-based window
+eframe = { version = "0.31", features = ["glow"] } # egui-based window
 sysinfo = "0.33"     # process list + per-process memory
 windows = { version = "0.58", features = [
     "Win32_Foundation",

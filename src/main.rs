@@ -1,5 +1,6 @@
-// Memory Saver — M1: tiny window, live consumed-RAM bar. No actions yet.
-// Design reference: docs/mockups/mockups.html (state A).
+// Memory Saver — M1.5: modernized state-A window per Mike's 12-12 feedback:
+// bigger right-hand text, centered "Free up" label, less bare (gradient bar with
+// glow, quartile ticks, rounded card, live dot). Design ref: docs/mockups/mockups.html.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
@@ -10,6 +11,7 @@ const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 struct AppState {
     used_gb: f64,
     total_gb: f64,
+    shown_frac: f32,
     last_refresh: std::time::Instant,
 }
 
@@ -17,10 +19,12 @@ impl AppState {
     fn new() -> Self {
         let mut app = Self {
             used_gb: 0.0,
-            total_gb: 0.0,
+            total_gb: 1.0,
+            shown_frac: 0.0,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(1),
         };
         app.sample();
+        app.shown_frac = (app.used_gb / app.total_gb) as f32;
         app
     }
 
@@ -32,6 +36,44 @@ impl AppState {
         self.used_gb = sys.used_memory() as f64 / GB;
         self.last_refresh = std::time::Instant::now();
     }
+
+    fn status_line(&self) -> &'static str {
+        let frac = self.used_gb / self.total_gb;
+        if frac > 0.92 {
+            "Running hot — click Free up when ready"
+        } else if frac > 0.75 {
+            "Getting busy — idle apps available to free"
+        } else {
+            "Healthy — plenty of headroom"
+        }
+    }
+}
+
+/// Horizontal two-stop gradient across a rect, ends rounded.
+fn paint_gradient(ui: &egui::Ui, rect: egui::Rect, radius: f32, a: egui::Color32, b: egui::Color32) {
+    let painter = ui.painter();
+    let steps = 48;
+    let w = rect.width() / steps as f32;
+    for i in 0..steps {
+        let t = i as f32 / (steps - 1) as f32;
+        let col = egui::Color32::from_rgb(
+            (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
+            (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
+            (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
+        );
+        let x0 = rect.min.x + i as f32 * w;
+        let seg = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.min.y),
+            egui::pos2((x0 + w + 1.0).min(rect.max.x), rect.max.y),
+        );
+        if i == 0 {
+            painter.rect_filled(seg, egui::CornerRadius { nw: radius as u8, sw: radius as u8, ne: 0, se: 0 }, col);
+        } else if i == steps - 1 {
+            painter.rect_filled(seg, egui::CornerRadius { nw: 0, sw: 0, ne: radius as u8, se: radius as u8 }, col);
+        } else {
+            painter.rect_filled(seg, 0.0, col);
+        }
+    }
 }
 
 impl eframe::App for AppState {
@@ -39,91 +81,158 @@ impl eframe::App for AppState {
         if self.last_refresh.elapsed().as_secs_f64() >= 1.0 {
             self.sample();
         }
+        let target = (self.used_gb / self.total_gb).clamp(0.0, 1.0) as f32;
+        let diff = target - self.shown_frac;
+        if diff.abs() > 0.0004 {
+            self.shown_frac += diff * 0.25;
+        } else {
+            self.shown_frac = target;
+        }
+        let frac = self.shown_frac;
 
-        // Dark charcoal theme matching the mockup.
         ctx.set_visuals({
             let mut v = egui::Visuals::dark();
-            v.panel_fill = egui::Color32::from_rgb(0x1b, 0x1d, 0x22);
-            v.window_fill = egui::Color32::from_rgb(0x1b, 0x1d, 0x22);
-            v.extreme_bg_color = egui::Color32::from_rgb(0x2a, 0x2d, 0x34);
+            v.panel_fill = egui::Color32::from_rgb(0x15, 0x17, 0x1b);
+            v.window_fill = egui::Color32::from_rgb(0x15, 0x17, 0x1b);
+            v.extreme_bg_color = egui::Color32::from_rgb(0x24, 0x27, 0x2d);
+            v.faint_bg_color = egui::Color32::from_rgb(0x1b, 0x1e, 0x23);
             v
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("MEMORY SAVER")
-                    .small()
-                    .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98))
-                    .weak(),
-            );
-            ui.add_space(10.0);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(0x1b, 0x1d, 0x22))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, egui::Color32::from_rgb(0x3d, 0xdc, 0x84));
+                    ui.label(
+                        egui::RichText::new("MEMORY SAVER")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(0x9a, 0x9f, 0xa9)),
+                    );
+                });
+                ui.add_space(14.0);
 
-            // Big number + "of X GB used"
-            let frac = (self.used_gb / self.total_gb).clamp(0.0, 1.0) as f32;
-            let bar_color = if frac < 0.6 {
-                egui::Color32::from_rgb(0x3d, 0xdc, 0x84) // green
-            } else if frac < 0.85 {
-                egui::Color32::from_rgb(0xf0, 0xb4, 0x29) // amber
-            } else {
-                egui::Color32::from_rgb(0xef, 0x44, 0x44) // red
-            };
+                let avail = self.total_gb - self.used_gb;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:.1}", self.used_gb))
+                                .size(40.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new("GB in use")
+                                .size(13.0)
+                                .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98)),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:.0} GB total", self.total_gb))
+                                .size(18.0)
+                                .color(egui::Color32::from_rgb(0xb8, 0xbd, 0xc7)),
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{:.1} GB free", avail))
+                            .size(15.0)
+                            .color(egui::Color32::from_rgb(0x6d, 0xc8, 0x8f)),
+                    );
+                });
+                ui.add_space(10.0);
 
-            let avail = self.total_gb - self.used_gb;
-            ui.horizontal(|ui| {
+                let bar_h = 14.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), bar_h), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 7.0, egui::Color32::from_rgb(0x24, 0x27, 0x2d));
+
+                let (ca, cb) = if frac < 0.6 {
+                    (egui::Color32::from_rgb(0x34, 0xd3, 0x99), egui::Color32::from_rgb(0xa3, 0xe6, 0xa1))
+                } else if frac < 0.85 {
+                    (egui::Color32::from_rgb(0xf0, 0xb4, 0x29), egui::Color32::from_rgb(0xfb, 0xbf, 0x24))
+                } else {
+                    (egui::Color32::from_rgb(0xf9, 0x73, 0x16), egui::Color32::from_rgb(0xef, 0x44, 0x44))
+                };
+                let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height()));
+                if fill.width() > 2.0 {
+                    paint_gradient(ui, fill, 7.0, ca, cb);
+                    let glow = egui::Rect::from_min_max(
+                        egui::pos2(fill.max.x - 3.0, rect.min.y - 2.0),
+                        egui::pos2(fill.max.x + 3.0, rect.max.y + 2.0),
+                    );
+                    ui.painter().rect_filled(glow, 4.0, cb.linear_multiply(0.35));
+                }
+                for q in [0.25f32, 0.5, 0.75] {
+                    let x = rect.min.x + rect.width() * q;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x - 0.5, rect.min.y + 3.0),
+                            egui::pos2(x + 0.5, rect.max.y - 3.0),
+                        ),
+                        0.0,
+                        egui::Color32::from_rgba_premultiplied(0x15, 0x17, 0x1b, 160),
+                    );
+                }
+
+                ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(format!("{:.1} GB", self.used_gb))
-                        .size(34.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-                ui.label(
-                    egui::RichText::new(format!("of {:.0} GB used · {:.1} GB free", self.total_gb, avail))
-                        .small()
+                    egui::RichText::new(self.status_line())
+                        .size(13.0)
                         .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98)),
                 );
+                ui.add_space(14.0);
+
+                let btn_h = 44.0;
+                let (btn_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), btn_h), egui::Sense::click());
+                let hovered = resp.hovered();
+                let base = if hovered {
+                    (egui::Color32::from_rgb(0x60, 0xa5, 0xfa), egui::Color32::from_rgb(0x3b, 0x82, 0xf6))
+                } else {
+                    (egui::Color32::from_rgb(0x3b, 0x82, 0xf6), egui::Color32::from_rgb(0x25, 0x63, 0xd1))
+                };
+                if hovered {
+                    ui.painter().rect_filled(
+                        btn_rect.expand(2.0).translate(egui::vec2(0.0, 2.0)),
+                        12.0,
+                        egui::Color32::from_rgba_premultiplied(0x3b, 0x82, 0xf6, 40),
+                    );
+                }
+                paint_gradient(ui, btn_rect, 12.0, base.0, base.1);
+                let galley = ctx.fonts(|f| {
+                    f.layout_no_wrap("Free up".to_owned(), egui::FontId::proportional(16.0), egui::Color32::WHITE)
+                });
+                ui.painter().galley(
+                    btn_rect.center() - 0.5 * galley.size(),
+                    galley,
+                    egui::Color32::WHITE,
+                );
+
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("M1 preview · classification lands in M2")
+                        .small()
+                        .color(egui::Color32::from_rgb(0x5c, 0x61, 0x6a)),
+                );
             });
-            ui.add_space(12.0);
 
-            // The bar
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 12.0),
-                egui::Sense::hover(),
-            );
-            ui.painter().rect_filled(rect, 6.0, egui::Color32::from_rgb(0x2a, 0x2d, 0x34));
-            let fill = egui::Rect::from_min_size(
-                rect.min,
-                egui::vec2(rect.width() * frac, rect.height()),
-            );
-            ui.painter().rect_filled(fill, 6.0, bar_color);
-
-            ui.add_space(16.0);
-
-            // M1: button exists but is inert (M4 wires it).
-            let btn = egui::Button::new(
-                egui::RichText::new("Free up").size(15.0).strong().color(egui::Color32::WHITE),
-            )
-            .fill(egui::Color32::from_rgb(0x3b, 0x82, 0xf6))
-            .min_size(egui::vec2(ui.available_width(), 40.0));
-            let _ = ui.add(btn);
-
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new("M1 preview · classification lands in M2")
-                    .small()
-                    .color(egui::Color32::from_rgb(0x6d, 0x72, 0x7c)),
-            );
-        });
-
-        // Repaint once per second for the live number.
-        ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+        let animating = (target - self.shown_frac).abs() > 0.0004;
+        ctx.request_repaint_after(std::time::Duration::from_millis(if animating { 33 } else { 1000 }));
     }
 }
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([360.0, 240.0])
+            .with_inner_size([380.0, 270.0])
             .with_resizable(false)
             .with_title("Memory Saver"),
         ..Default::default()
