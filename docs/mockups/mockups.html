@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+*{margin:0;box-sizing:border-box;font-family:'Segoe UI',system-ui,sans-serif}
+body{display:flex;gap:28px;flex-wrap:wrap;padding:24px;background:transparent;color:#e8e8ec}
+.win{width:360px;border-radius:14px;background:#1b1d22;border:1px solid #2c2f36;box-shadow:0 12px 40px rgba(0,0,0,.5);padding:22px 22px 18px}
+.t{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#8b8f98;margin-bottom:14px}
+.big{font-size:38px;font-weight:700;color:#fff}.of{font-size:14px;color:#8b8f98;margin-left:6px}
+.bar{position:relative;height:12px;border-radius:6px;background:#2a2d34;margin:16px 0 6px;overflow:visible}
+.ghost{position:absolute;left:0;top:0;height:100%;width:42%;border-radius:6px;border:1px dashed #565b66;opacity:.7}
+.fill{position:absolute;left:0;top:0;height:100%;border-radius:6px;background:linear-gradient(90deg,#3ddc84,#f0b429)}
+.pill{position:absolute;top:-30px;font-size:12px;font-weight:600;padding:3px 10px;border-radius:10px}
+.row{display:flex;align-items:center;gap:10px;margin-top:14px}
+.btn{flex:1;text-align:center;background:#3b82f6;color:#fff;font-weight:600;font-size:15px;padding:12px 0;border-radius:10px;cursor:pointer}
+.link{color:#8b8f98;font-size:13px;text-decoration:underline;cursor:pointer}
+.sub{margin-top:12px;font-size:12px;color:#6d727c;text-align:center}
+.list{margin-top:16px;border-top:1px solid #2c2f36;padding-top:10px}
+.h{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#8b8f98;margin-bottom:6px}
+.it{display:flex;justify-content:space-between;font-size:14px;padding:7px 4px;border-radius:6px}
+.it:hover{background:#23262c}.amt{color:#8b8f98}
+.lock{font-size:11px;color:#f0b429;margin-left:8px}
+.cap{width:100%;text-align:center;font-size:12px;color:#8b8f98;margin-top:8px}
+.col{display:flex;flex-direction:column}
+</style></head><body>
+<div class="col"><div class="win">
+  <div class="t">Memory Saver</div>
+  <div><span class="big">54.2 GB</span><span class="of">of 128 GB used</span></div>
+  <div class="bar"><div class="fill" style="width:42%"></div></div>
+  <div class="row"><span class="link">Preview</span><div class="btn">Free up</div></div>
+  <div class="sub">3 idle apps ready · 6.8 GB available to free</div>
+</div><div class="cap">A — resting state</div></div>
+
+<div class="col"><div class="win">
+  <div class="t">Memory Saver</div>
+  <div><span class="big">47.4 GB</span><span class="of">of 128 GB used</span></div>
+  <div class="bar">
+    <div class="ghost"></div>
+    <div class="fill" style="width:37%;transition:width 1s"></div>
+    <div class="pill" style="left:30%;background:#12351f;color:#3ddc84">−6.8 GB freed</div>
+  </div>
+  <div class="row"><div class="btn">Free up</div></div>
+  <div class="sub">5 apps closed · nothing sacred touched</div>
+</div><div class="cap">B — just after clicking Free up (ghost outline = old level)</div></div>
+
+<div class="col"><div class="win">
+  <div class="t">Memory Saver</div>
+  <div><span class="big">54.2 GB</span><span class="of">of 128 GB used</span></div>
+  <div class="bar"><div class="fill" style="width:42%"></div></div>
+  <div class="row"><div class="btn">Free up</div></div>
+  <div class="list">
+    <div class="h">Ready to close — 6.8 GB</div>
+    <div class="it"><span>Discord</span><span class="amt">1.9 GB</span></div>
+    <div class="it"><span>Spotify</span><span class="amt">0.8 GB</span></div>
+    <div class="it"><span>uTorrent</span><span class="amt">4.1 GB</span></div>
+    <div class="h" style="margin-top:12px">Sacred — never touched</div>
+    <div class="it"><span>Ollama<span class="lock">🔒 sacred</span></span><span class="amt">22.3 GB</span></div>
+  </div>
+</div><div class="cap">C — Preview expanded (right-click / Preview link)</div></div>
+</body></html>
