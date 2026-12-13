@@ -453,7 +453,15 @@ impl eframe::App for AppState {
                 egui::ViewportId::from_hash_of("preview"),
                 egui::ViewportBuilder::default()
                     .with_inner_size([380.0, 560.0])
-                    .with_title("Preview — process tiers"),
+                    .with_title("Preview — process tiers")
+                    .with_position({
+                        let r = ctx.input(|i| i.viewport().inner_rect);
+                        match r {
+                            // card is always-on-top; place preview clear of its right edge
+                            Some(r) => egui::emath::pos2(r.right() + 24.0, r.top()),
+                            None => egui::emath::pos2(420.0, 60.0),
+                        }
+                    }),
                 move |ctx, _class| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.label(
