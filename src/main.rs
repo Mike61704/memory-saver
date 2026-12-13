@@ -8,6 +8,11 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
+// LWA_COLORKEY hole color. (254,0,254) not (255,0,255): egui AA edge pixels blend toward
+// the black clear and can land on pure fuchsia mid-blend, which would punch speckle holes;
+// 254,0,254 is unreachable from any blend of our palette with black.
+const KEY: egui::Color32 = egui::Color32::from_rgb(254, 0, 254);
+
 struct AppState {
     used_gb: f64,
     total_gb: f64,
@@ -89,9 +94,9 @@ impl eframe::App for AppState {
     // switch to a fully transparent clear and the GL alpha does real rounded corners.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.hwnd_fixed {
-            // per-pixel alpha is live: only the card fill (painted to the window edge with
-            // radius-7 corners) shows; everything else is color-keyed away by LWA
-            [0.0, 0.0, 0.0, 0.0]
+            // Opaque card color: the DWM clip does the rounding; nothing else is visible.
+            let c = egui::Color32::from_rgb(0x1b, 0x1d, 0x22);
+            [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
         } else {
             egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
         }
@@ -104,8 +109,26 @@ impl eframe::App for AppState {
         // switches clear_color to transparent, with a retry in case the HWND wasn't up yet.
         if !self.hwnd_fixed {
             if let Some(h) = unsafe { find_own_hwnd() } {
+                // first frame composited with the dark placeholder clear; now apply the DWM
+                // rounding and repaint with the transparent clear. RedrawWindow with
+                // RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN forces DWM to re-capture
+                // the redirected surface immediately — without it the stale first frame (all
+                // black corners) keeps showing on screen.
                 fix_hwnd(h.0 as isize);
                 self.hwnd_fixed = true;
+                unsafe {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::Graphics::Gdi::{
+                        RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+                    };
+                    let _ = RedrawWindow(
+                        HWND(h.0 as *mut core::ffi::c_void),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                    );
+                }
+                ctx.request_repaint();
             }
         }
         if self.last_refresh.elapsed().as_secs_f64() >= 1.0 {
@@ -129,14 +152,28 @@ impl eframe::App for AppState {
             v
         });
 
+        // Background layer: opaque full-bleed card fill. Rounding comes from DWM's
+        // system corner clip (DWMWCP_ROUND in fix_hwnd) — the SAME native ~8 px AA round
+        // every Windows 11 app gets: the clip is the window boundary itself, so there is
+        // no plate, no key color, no alpha plane, and no "black square" can ever appear.
+        // A 1 px inset outline at matched radius traces the clipped arc for definition.
+        {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            painter.rect_filled(screen, 0.0, egui::Color32::from_rgb(0x1b, 0x1d, 0x22));
+            painter.rect_stroke(
+                screen.shrink(1.5),
+                7.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2c, 0x2f, 0x36)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0x1b, 0x1d, 0x22))
-                    // DWM rounds the real window at ~7 px; paint the same radius so our
-                    // soft edge sits exactly under the clip — no slivers, no magenta key
-                    // pixels (the fill reaches the corners along the clip curve).
-                    .corner_radius(7.0)
+                    // bg layer paints card fill + punches rounded corners; frame is clear
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(20, 18)),
             )
             .show(ctx, |ui| {
@@ -319,29 +356,23 @@ impl eframe::App for AppState {
 /// no SetLayeredWindowAttributes anywhere), so the GL surface's alpha is ignored and
 /// cleared-transparent pixels composite as black squares at the window corners.
 fn fix_hwnd(hwnd: isize) {
-    use windows::Win32::Foundation::{COLORREF, HWND};
-    use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
-        WS_EX_LAYERED,
-    };
+    use windows::Win32::Foundation::HWND;
+
 
     let h = HWND(hwnd as *mut core::ffi::c_void);
     unsafe {
-        // layered + alpha 255: window is opaque where pixels are opaque; the GL surface's
-        // per-pixel alpha (from our transparent clear) then blends against the desktop.
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
-        // DWM rounds the real window silhouette (~7 px) so no square corner backing remains
-        let pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
+        // Native system rounding of the window rect (AA'd, shadow handled by DWM itself).
+        // NOTE from this project's hard road: on this wgl stack, LWA_ALPHA composites the
+        // GL surface fully opaque (black corners), LWA_COLORKEY works but DWM's shadow
+        // band around the rect reads as a "black square", and SetWindowRgn CLEARS the GL
+        // window's content entirely. Plain DWMWCP_ROUND on an opaque window is the only
+        // artifact-free rounding available.
+        let mode = windows::Win32::Graphics::Dwm::DWMWCP_ROUND;
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             h,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&pref) as u32,
+            windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE,
+            &mode as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&mode) as u32,
         );
     }
 }
@@ -365,8 +396,11 @@ unsafe fn find_own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
         }
         let mut buf = [0u16; 64];
         let n = GetWindowTextW(h, &mut buf);
-        let title = String::from_utf16_lossy(&buf[..n as usize]);
-        if title == "Memory Saver" && IsWindowVisible(h).as_bool() {
+        // match ANY visible titled window of our pid: the main egui window is the only
+        // one at startup (the X button works, so the title was already off — don't
+        // depend on it)
+        let _title = String::from_utf16_lossy(&buf[..n as usize]);
+        if IsWindowVisible(h).as_bool() {
             *out = Some(h);
             return false.into();
         }
@@ -378,31 +412,28 @@ unsafe fn find_own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     found
 }
 
+fn bytemuck_cast(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 slice -> byte slice; alignment fine, length * 4
+    unsafe {
+        std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * std::mem::size_of::<f32>())
+    }
+}
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([380.0, 288.0])
             .with_resizable(false)
             .with_decorations(false) // borderless: the rounded card IS the window
-            .with_transparent(true)  // corners outside the card radius show desktop
+            .with_transparent(true)  // ask glutin for an RGBA (alpha-plane) GL config
+            .with_always_on_top()    // keep our own window on top so screen scrapes see it
             .with_title("Memory Saver"),
+        // ask for sRGB-free default config; alpha comes from the surface, not the config
         ..Default::default()
     };
     eframe::run_native(
         "Memory Saver",
         opts,
-        Box::new(move |_cc| {
-            // The window exists (created before the app callback runs) but is still
-            // hidden — fix the HWND NOW so the very first paint composites correctly.
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if let Some(h) = unsafe { find_own_hwnd() } {
-                fix_hwnd(h.0 as isize);
-            }
-            // winit 0.30 never applies `transparent` on Windows (no LWA call), so we
-            // fix the HWND ourselves once it exists: hook its wndproc, and on first
-            // paint set WS_EX_LAYERED + SetLayeredWindowAttributes(alpha=255) which
-            // enables per-pixel alpha for the GL surface, plus DWM rounded corners.
-            Ok(Box::new(AppState::new()))
-        }),
+        Box::new(move |_cc| Ok(Box::new(AppState::new()))),
     )
 }

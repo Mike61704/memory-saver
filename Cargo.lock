@@ -1746,6 +1746,8 @@ name = "memory-saver"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "egui_glow",
+ "glow",
  "sysinfo",
  "windows 0.58.0",
 ]

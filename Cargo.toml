@@ -5,10 +5,13 @@ edition = "2021"
 
 [dependencies]
 eframe = { version = "0.31", features = ["glow"] } # egui-based window
+egui_glow = "0.31" # glow paint callbacks (corner punch)
+glow = "0.16" # raw GL for destination-out erase
 sysinfo = "0.33"     # process list + per-process memory
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
