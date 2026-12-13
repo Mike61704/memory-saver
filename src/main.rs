@@ -69,7 +69,13 @@ impl AppState {
                 sysinfo::RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().with_memory()),
             );
             sys.refresh_processes(ProcessesToUpdate::All, true);
+            let me = sysinfo::Pid::from_u32(std::process::id());
             for (pid, p) in sys.processes() {
+                // blueprint self-invisibility (locked 12-12): Memory Saver's own
+                // process is filtered out of every list entirely.
+                if *pid == me {
+                    continue;
+                }
                 let exe = p.exe().map(|s| s.to_string_lossy().into_owned());
                 let name = p.name().to_string_lossy().into_owned();
                 let pb = p.memory(); // bytes via sysinfo 0.32
