@@ -359,20 +359,21 @@ impl eframe::App for AppState {
                 // Soft outer halo: generous alpha, concentric arcs (radius grows with the
                 // rect), full-panel clip so it never gets sliced at the margins.
                 if hovered {
-                    let halo_rect = btn_rect.expand(3.0 * ht);
-                    ui.painter()
-                        .with_clip_rect(ui.max_rect())
-                        .rect_filled(
-                            halo_rect,
-                            12.0 + 3.0 * ht,
-                            // UNmultiplied on purpose: with from_rgba_premultiplied,
-                            // RGB 96/165/250 at alpha 70 is invalid premul (channels >
-                            // alpha), and egui's blend ADDs the raw channels to the bg
-                            // instead of lerping -> the halo rendered as a bright opaque
-                            // ring (measured 116,186,255 over card 27,29,34 vs the face's
-                            // 77,147,247) = the "outline" artifact Mike screenshotted.
-                            egui::Color32::from_rgba_unmultiplied(0x60, 0xa5, 0xfa, (70.0 * ht) as u8),
+                    // Three stacked bands = actual falloff. The single expand(3) band left
+                    // only 1 translucent px visible past the grown face (measured: a hard
+                    // 70,111,165 line above the 77,147,247 face) — a thin 1 px band at any
+                    // alpha reads as an OUTLINE, not a glow. Wide->narrow alphas escalate
+                    // so the sum falls off smoothly over 6 px (premul bug fixed prior).
+                    let painter = ui.painter().with_clip_rect(ui.max_rect());
+                    for (exp, a) in [(6.0_f32, 16.0_f32), (4.0, 26.0), (2.0, 40.0)] {
+                        painter.rect_filled(
+                            btn_rect.expand(exp * ht),
+                            12.0 + exp * ht,
+                            egui::Color32::from_rgba_unmultiplied(
+                                0x60, 0xa5, 0xfa, (a * ht) as u8,
+                            ),
                         );
+                    }
                 }
 
                 // The button face itself lifts: scale up slightly and brighten the gradient
