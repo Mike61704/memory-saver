@@ -15,6 +15,8 @@ struct AppState {
     last_refresh: std::time::Instant,
     // physical-px offset from window outer top-left to the cursor, fixed at grab time
     grab_offset: Option<egui::Vec2>,
+    // one-shot Win32 transparency/corner fix (needs a UI thread + visible window)
+    hwnd_fixed: bool,
 }
 
 impl AppState {
@@ -25,6 +27,7 @@ impl AppState {
             shown_frac: 0.0,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(1),
             grab_offset: None,
+            hwnd_fixed: false,
         };
         app.sample();
         app.shown_frac = (app.used_gb / app.total_gb) as f32;
@@ -80,7 +83,31 @@ fn paint_gradient(ui: &egui::Ui, rect: egui::Rect, radius: f32, a: egui::Color32
 }
 
 impl eframe::App for AppState {
+    // winit 0.30 accepts `transparent` but never applies WS_EX_LAYERED on Windows, so a
+    // zero-alpha clear just renders black. While the HWND is un-fixed, clear with a barely
+    // translucent dark (eframe default trick); once fix_hwnd enables per-pixel alpha we
+    // switch to a fully transparent clear and the GL alpha does real rounded corners.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.hwnd_fixed {
+            // per-pixel alpha is live: only the card fill (painted to the window edge with
+            // radius-7 corners) shows; everything else is color-keyed away by LWA
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // winit 0.30 never applies `transparent` on Windows (no SetLayeredWindowAttributes
+        // anywhere), so the GL alpha is ignored and the cleared corners composite black.
+        // fix_hwnd() was already called pre-paint from the app callback; this flag just
+        // switches clear_color to transparent, with a retry in case the HWND wasn't up yet.
+        if !self.hwnd_fixed {
+            if let Some(h) = unsafe { find_own_hwnd() } {
+                fix_hwnd(h.0 as isize);
+                self.hwnd_fixed = true;
+            }
+        }
         if self.last_refresh.elapsed().as_secs_f64() >= 1.0 {
             self.sample();
         }
@@ -106,9 +133,10 @@ impl eframe::App for AppState {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(0x1b, 0x1d, 0x22))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2c, 0x2f, 0x36)))
-                    .corner_radius(14.0)
-                    .outer_margin(egui::Margin::same(3))
+                    // DWM rounds the real window at ~7 px; paint the same radius so our
+                    // soft edge sits exactly under the clip — no slivers, no magenta key
+                    // pixels (the fill reaches the corners along the clip curve).
+                    .corner_radius(7.0)
                     .inner_margin(egui::Margin::symmetric(20, 18)),
             )
             .show(ctx, |ui| {
@@ -120,8 +148,10 @@ impl eframe::App for AppState {
                 let bg = ui
                     .interact(panel_rect, egui::Id::new("bg_drag"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::Grab);
-                if bg.hovered() {
-                    ctx.request_repaint(); // keep drag state live while mouse is on the card
+                if bg.is_pointer_button_down_on() {
+                    ctx.request_repaint(); // full-rate loop while dragging = smooth tracking
+                } else if bg.hovered() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 }
                 let scale = ctx.pixels_per_point();
                 if bg.is_pointer_button_down_on() {
@@ -284,6 +314,70 @@ impl eframe::App for AppState {
     }
 }
 
+/// Win32 surgery on our own HWND: layered per-pixel alpha + DWM rounded corners.
+/// winit 0.30 accepts `transparent` but never applies it on Windows (no WS_EX_LAYERED,
+/// no SetLayeredWindowAttributes anywhere), so the GL surface's alpha is ignored and
+/// cleared-transparent pixels composite as black squares at the window corners.
+fn fix_hwnd(hwnd: isize) {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    unsafe {
+        // layered + alpha 255: window is opaque where pixels are opaque; the GL surface's
+        // per-pixel alpha (from our transparent clear) then blends against the desktop.
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        // DWM rounds the real window silhouette (~7 px) so no square corner backing remains
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+/// Find this process's top-level window whose title is exactly "Memory Saver".
+unsafe fn find_own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+    let pid = std::process::id();
+    let mut found: Option<HWND> = None;
+    unsafe extern "system" fn cb(h: HWND, lparam: LPARAM) -> BOOL {
+        let (pid, out) = &mut *(lparam.0 as *mut (u32, Option<HWND>));
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut wpid));
+        if wpid != *pid {
+            return true.into();
+        }
+        let len = GetWindowTextLengthW(h);
+        if len == 0 {
+            return true.into();
+        }
+        let mut buf = [0u16; 64];
+        let n = GetWindowTextW(h, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        if title == "Memory Saver" && IsWindowVisible(h).as_bool() {
+            *out = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    let pair = (pid, &mut found);
+    let lp = LPARAM(&pair as *const _ as isize);
+    EnumWindows(Some(cb), lp).ok()?;
+    found
+}
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -297,6 +391,18 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Memory Saver",
         opts,
-        Box::new(|_cc| Ok(Box::new(AppState::new()))),
+        Box::new(move |_cc| {
+            // The window exists (created before the app callback runs) but is still
+            // hidden — fix the HWND NOW so the very first paint composites correctly.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Some(h) = unsafe { find_own_hwnd() } {
+                fix_hwnd(h.0 as isize);
+            }
+            // winit 0.30 never applies `transparent` on Windows (no LWA call), so we
+            // fix the HWND ourselves once it exists: hook its wndproc, and on first
+            // paint set WS_EX_LAYERED + SetLayeredWindowAttributes(alpha=255) which
+            // enables per-pixel alpha for the GL surface, plus DWM rounded corners.
+            Ok(Box::new(AppState::new()))
+        }),
     )
 }

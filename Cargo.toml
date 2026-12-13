@@ -8,6 +8,7 @@ eframe = { version = "0.31", features = ["glow"] } # egui-based window
 sysinfo = "0.33"     # process list + per-process memory
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
