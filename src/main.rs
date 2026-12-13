@@ -518,48 +518,82 @@ impl eframe::App for AppState {
                                 .color(egui::Color32::GRAY),
                         );
                         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            for p in procs.iter().take(120) {
-                                let col = match p.tier {
-                                    Tier::Sacred => egui::Color32::from_rgb(0x3d, 0xdc, 0x84),
-                                    Tier::KillableIdle => egui::Color32::from_rgb(0x60, 0xa5, 0xfa),
-                                    Tier::Gray => egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
-                                };
-                                ui.horizontal(|ui| {
-                                    // tier label is the pin toggle: click flips that app
-                                    // between pinned-Sacred and pinned-not-Sacred (saved
-                                    // to overrides.json; user clicks beat pattern rules).
-                                    let btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(format!("{:?}", p.tier))
-                                                    .color(col),
+                            // Group rows: the classifier's WHY becomes the group name
+                            // (Mike 12-13: collapsible Sacred lists, dynamically named).
+                            // User-pinned Sacred land under "Pinned by you" automatically.
+                            let group_of = |p: &ProcInfo| -> &'static str {
+                                match p.tier {
+                                    Tier::Sacred => match p.reason {
+                                        "windows system process" => "System",
+                                        "pinned sacred by user" => "Pinned by you",
+                                        _ => "AI",
+                                    },
+                                    Tier::KillableIdle => "Killable idle",
+                                    Tier::Gray => match p.reason {
+                                        "pinned not sacred by user" => "Pinned by you",
+                                        _ => "Not sacred",
+                                    },
+                                }
+                            };
+                            let order = ["AI", "Pinned by you", "Killable idle", "System", "Not sacred"];
+                            let mut rows = |ui: &mut egui::Ui, items: &[ProcInfo]| {
+                                for p in items {
+                                    let col = match p.tier {
+                                        Tier::Sacred => egui::Color32::from_rgb(0x3d, 0xdc, 0x84),
+                                        Tier::KillableIdle => egui::Color32::from_rgb(0x60, 0xa5, 0xfa),
+                                        Tier::Gray => egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let btn = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(format!("{:?}", p.tier))
+                                                        .color(col),
+                                                )
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .corner_radius(4.0)
+                                                .small(),
                                             )
-                                            .fill(egui::Color32::TRANSPARENT)
-                                            .corner_radius(4.0)
-                                            .small(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!(
-                                            "click to pin/unpin · {}",
-                                            p.reason
-                                        ));
-                                    if btn.clicked() {
-                                        toggles.lock().unwrap().push(p.name.clone());
-                                    }
-                                    let gb = p.private_bytes as f64 / GB;
-                                    let size = if gb >= 0.05 {
-                                        format!("{:.1} GB", gb)
-                                    } else {
-                                        format!("{:.0} MB", gb * 1024.0)
-                                    };
-                                    let pinned = p.reason.contains("pinned");
-                                    let txt = if pinned {
-                                        format!("{} · {} 📌", p.name, size)
-                                    } else {
-                                        format!("{} · {}", p.name, size)
-                                    };
-                                    ui.label(txt);
-                                });
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "click to pin/unpin · {}",
+                                                p.reason
+                                            ));
+                                        if btn.clicked() {
+                                            toggles.lock().unwrap().push(p.name.clone());
+                                        }
+                                        let gb = p.private_bytes as f64 / GB;
+                                        let size = if gb >= 0.05 {
+                                            format!("{:.1} GB", gb)
+                                        } else {
+                                            format!("{:.0} MB", gb * 1024.0)
+                                        };
+                                        let pinned = p.reason.contains("pinned");
+                                        let txt = if pinned {
+                                            format!("{} · {} 📌", p.name, size)
+                                        } else {
+                                            format!("{} · {}", p.name, size)
+                                        };
+                                        ui.label(txt);
+                                    });
+                                }
+                            };
+                            for g in order {
+                                let members: Vec<ProcInfo> =
+                                    procs.iter().filter(|p| group_of(p) == g).cloned().collect();
+                                if members.is_empty() {
+                                    continue;
+                                }
+                                let tot: f64 =
+                                    members.iter().map(|p| p.private_bytes as f64 / GB).sum();
+                                let hdr = egui::CollapsingHeader::new(format!(
+                                    "{} · {} procs · {:.1} GB",
+                                    g,
+                                    members.len(),
+                                    tot
+                                ))
+                                .default_open(g != "System" && g != "Not sacred");
+                                hdr.show(ui, |ui| rows(ui, &members));
                             }
                         });
                     });
