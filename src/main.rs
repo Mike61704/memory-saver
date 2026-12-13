@@ -14,6 +14,8 @@ const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const KEY: egui::Color32 = egui::Color32::from_rgb(254, 0, 254);
 
 struct AppState {
+    btn_t: f32,
+    hover_timer: std::time::Instant,
     used_gb: f64,
     total_gb: f64,
     shown_frac: f32,
@@ -27,6 +29,8 @@ struct AppState {
 impl AppState {
     fn new() -> Self {
         let mut app = Self {
+            btn_t: 0.0,
+            hover_timer: std::time::Instant::now(),
             used_gb: 0.0,
             total_gb: 1.0,
             shown_frac: 0.0,
@@ -85,6 +89,24 @@ fn paint_gradient(ui: &egui::Ui, rect: egui::Rect, radius: f32, a: egui::Color32
             painter.rect_filled(seg, 0.0, col);
         }
     }
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let ta = t.clamp(0.0, 1.0);
+    let ar = a.r() as f32;
+    let ag = a.g() as f32;
+    let ab = a.b() as f32;
+    let aa = a.a() as f32;
+    let br = b.r() as f32;
+    let bg = b.g() as f32;
+    let bb = b.b() as f32;
+    let ba = b.a() as f32;
+    egui::Color32::from_rgba_premultiplied(
+        (ar + (br - ar) * ta).round() as u8,
+        (ag + (bg - ag) * ta).round() as u8,
+        (ab + (bb - ab) * ta).round() as u8,
+        (aa + (ba - aa) * ta).round() as u8,
+    )
 }
 
 impl eframe::App for AppState {
@@ -315,27 +337,54 @@ impl eframe::App for AppState {
 
                 let btn_h = 44.0;
                 let (btn_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), btn_h), egui::Sense::click());
-                let hovered = resp.hovered();
-                let base = if hovered {
-                    (egui::Color32::from_rgb(0x60, 0xa5, 0xfa), egui::Color32::from_rgb(0x3b, 0x82, 0xf6))
+                // Hover state is tweened (t ~ 12 fps steps over ~150 ms) so the effect
+                // fades in/out instead of snapping — Mike's "offset / square under it"
+                // complaint was the old version drawing a translucent halo that only peeked
+                // 3 px past an OPAQUE base: mid-halo read as a misaligned ghost with a hard
+                // square button underneath. Now the visible button itself grows and brightens.
+                let dt = self.hover_timer.elapsed().as_secs_f32();
+                self.hover_timer = std::time::Instant::now();
+                let step = (dt / 0.15).clamp(0.0, 1.0); // ~150 ms transition
+                let ht = if resp.hovered() || resp.is_pointer_button_down_on() {
+                    (self.btn_t + step).min(1.0)
                 } else {
-                    (egui::Color32::from_rgb(0x3b, 0x82, 0xf6), egui::Color32::from_rgb(0x25, 0x63, 0xd1))
+                    (self.btn_t - step).max(0.0)
                 };
+                if (ht - self.btn_t).abs() > f32::EPSILON {
+                    self.btn_t = ht;
+                    ctx.request_repaint(); // keep the tween loop alive while animating
+                }
+                let hovered = ht > 0.01;
+
+                // Soft outer halo: generous alpha, concentric arcs (radius grows with the
+                // rect), full-panel clip so it never gets sliced at the margins.
                 if hovered {
-                    // Symmetric halo that can't clip: the old one expanded(2) but was drawn
-                    // with the panel-content clip (glow was flush against the 20 px side
-                    // margins, so the side lobes got guillotined = "cut outside" artifact).
-                    // Raise the clip to the full panel rect and center the halo; radius +3
-                    // keeps its arcs concentric with the base button's 12 px.
+                    let halo_rect = btn_rect.expand(3.0 * ht);
                     ui.painter()
                         .with_clip_rect(ui.max_rect())
                         .rect_filled(
-                            btn_rect.expand(3.0),
-                            15.0,
-                            egui::Color32::from_rgba_premultiplied(0x3b, 0x82, 0xf6, 40),
+                            halo_rect,
+                            12.0 + 3.0 * ht,
+                            egui::Color32::from_rgba_premultiplied(0x60, 0xa5, 0xfa, (70.0 * ht) as u8),
                         );
                 }
-                paint_gradient(ui, btn_rect, 12.0, base.0, base.1);
+
+                // The button face itself lifts: scale up slightly and brighten the gradient
+                // toward a lighter blue on hover, so there is no "base square" left visible
+                // outside the new fill — it IS the animation.
+                let grow = 2.0 * ht;
+                let face_rect = btn_rect.expand(grow);
+                let c_top = lerp_color(
+                    egui::Color32::from_rgb(0x3b, 0x82, 0xf6),
+                    egui::Color32::from_rgb(0x60, 0xa5, 0xfa),
+                    ht,
+                );
+                let c_bot = lerp_color(
+                    egui::Color32::from_rgb(0x25, 0x63, 0xd1),
+                    egui::Color32::from_rgb(0x3b, 0x82, 0xf6),
+                    ht,
+                );
+                paint_gradient(ui, face_rect, 12.0 + grow, c_top, c_bot);
                 let galley = ctx.fonts(|f| {
                     f.layout_no_wrap("Free up".to_owned(), egui::FontId::proportional(16.0), egui::Color32::WHITE)
                 });
