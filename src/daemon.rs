@@ -21,6 +21,15 @@ pub struct ProcInfo {
     pub reason: &'static str,
 }
 
+// Windows-protected system processes: not closable in practice (instant respawn)
+// and killing them mid-work causes OS-level damage or churn. Sacred by rule.
+// (Mike 12-13: "is Memory Compression part of hermes?" — no, it's the OS.)
+const SYSTEM_PROCESSES: &[&str] = &[
+    "system", "registry", "memory compression", "secure system", "idle",
+    "smss", "csrss", "wininit", "services", "lsass", "svchost", "winlogon",
+    "dwm", "fontdrvhost", "session manager", "wmiprvse", "sihclient",
+];
+
 // default sacred patterns (name substrings / path prefixes), matched case-insensitive.
 const SACRED_NAMES: &[&str] = &["strata", "llama", "comfyui", "python", "hermes", "vnc-vm"];
 const SACRED_PATH_PREFIXES: &[&str] = &[
@@ -83,6 +92,10 @@ pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
     }
     if Overrides::has(&ov.not_sacred, &lower_name) {
         return (Tier::Gray, "pinned not sacred by user");
+    }
+    // exact-name system process check BEFORE everything else (no substring slop)
+    if SYSTEM_PROCESSES.iter().any(|s| lower_name == *s || lower_name == format!("{s}.exe")) {
+        return (Tier::Sacred, "windows system process");
     }
     if let Some(path) = &p.exe_path {
         let lp = path.to_lowercase();
