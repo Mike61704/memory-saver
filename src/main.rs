@@ -3,6 +3,8 @@
 // glow, quartile ticks, rounded card, live dot). Design ref: docs/mockups/mockups.html.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod daemon;
+use daemon::{classify, ProcInfo, Tier};
 use eframe::egui;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
@@ -16,6 +18,9 @@ const KEY: egui::Color32 = egui::Color32::from_rgb(254, 0, 254);
 struct AppState {
     btn_t: f32,
     hover_timer: std::time::Instant,
+    show_preview: bool,
+    freeup_flash: Option<std::time::Instant>,
+    procs: Vec<ProcInfo>,
     used_gb: f64,
     total_gb: f64,
     shown_frac: f32,
@@ -30,6 +35,9 @@ impl AppState {
     fn new() -> Self {
         let mut app = Self {
             btn_t: 0.0,
+            show_preview: false,
+            freeup_flash: None,
+            procs: Vec::new(),
             hover_timer: std::time::Instant::now(),
             used_gb: 0.0,
             total_gb: 1.0,
@@ -49,6 +57,32 @@ impl AppState {
         );
         self.total_gb = sys.total_memory() as f64 / GB;
         self.used_gb = sys.used_memory() as f64 / GB;
+        // M2: enumerate + classify processes on each RAM refresh tick.
+        let mut procs = Vec::new();
+        {
+            use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System as SysSystem};
+            let mut sys = SysSystem::new_with_specifics(
+                sysinfo::RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().with_memory()),
+            );
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            for (pid, p) in sys.processes() {
+                let exe = p.exe().map(|s| s.to_string_lossy().into_owned());
+                let name = p.name().to_string_lossy().into_owned();
+                let pb = p.memory(); // bytes via sysinfo 0.32
+                let pi = ProcInfo {
+                    pid: pid.as_u32(),
+                    name,
+                    exe_path: exe,
+                    private_bytes: pb,
+                    tier: Tier::Gray,
+                    reason: "",
+                };
+                let (tier, reason) = classify(&pi);
+                procs.push(ProcInfo { tier, reason, ..pi });
+            }
+        }
+        procs.sort_by(|a, b| b.private_bytes.cmp(&a.private_bytes));
+        self.procs = procs;
         self.last_refresh = std::time::Instant::now();
     }
 
@@ -204,14 +238,18 @@ impl eframe::App for AppState {
                 // grab offset is captured once at press from GLOBAL cursor vs outer
                 // rect, so the window can't drift or rubber-band mid-drag.
                 let panel_rect = ui.max_rect();
-                let bg = ui
-                    .interact(panel_rect, egui::Id::new("bg_drag"), egui::Sense::drag())
+                let bg = ui.interact(
+                    panel_rect,
+                    egui::Id::new("bg_drag"),
+                    egui::Sense::drag().union(egui::Sense::click()),
+                )
                     .on_hover_cursor(egui::CursorIcon::Grab);
                 if bg.is_pointer_button_down_on() {
                     ctx.request_repaint(); // full-rate loop while dragging = smooth tracking
                 } else if bg.hovered() {
                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 }
+                let resp_rightclick = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
                 let scale = ctx.pixels_per_point();
                 if bg.is_pointer_button_down_on() {
                     // egui pointer pos is window-logical; outer_rect is physical.
@@ -257,10 +295,16 @@ impl eframe::App for AppState {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            // M1 preview: no daemon yet; Free up flashes a note instead of closing.
+                            self.freeup_flash = Some(std::time::Instant::now());
                         }
                     });
                 });
+                // Right-click anywhere on the card toggles the M2 Preview list.
+                if resp_rightclick {
+                    self.show_preview = !self.show_preview;
+                }
+
                 ui.add_space(14.0);
 
                 let avail = self.total_gb - self.used_gb;
@@ -328,11 +372,20 @@ impl eframe::App for AppState {
                 }
 
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(self.status_line())
-                        .size(13.0)
-                        .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98)),
-                );
+                let flashing = self.freeup_flash.map_or(false, |t| t.elapsed().as_secs_f32() < 1.2);
+                if flashing {
+                    ui.label(
+                        egui::RichText::new("Preview only — closing lands in M2")
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(0x60, 0xa5, 0xfa)),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(self.status_line())
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98)),
+                    );
+                }
                 ui.add_space(14.0);
 
                 let btn_h = 44.0;
@@ -392,7 +445,46 @@ impl eframe::App for AppState {
                 );
             });
 
-        let animating = (target - self.shown_frac).abs() > 0.0004;
+        // M2 Preview: read-only tiered list, own OS window (egui 0.31 Window is
+        // in-viewport only; deferred viewport gives a real second native window).
+        if self.show_preview {
+            let procs = self.procs.clone();
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("preview"),
+                egui::ViewportBuilder::default()
+                    .with_inner_size([380.0, 560.0])
+                    .with_title("Preview — process tiers"),
+                move |ctx, _class| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} processes", procs.len()))
+                                .small()
+                                .color(egui::Color32::GRAY),
+                        );
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            for p in procs.iter().take(120) {
+                                let col = match p.tier {
+                                    Tier::Sacred => egui::Color32::from_rgb(0x3d, 0xdc, 0x84),
+                                    Tier::KillableIdle => egui::Color32::from_rgb(0x60, 0xa5, 0xfa),
+                                    Tier::Gray => egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(col, format!("{:?}", p.tier));
+                                    ui.label(format!(
+                                        "{} · {:.1} GB",
+                                        p.name,
+                                        p.private_bytes as f64 / GB
+                                    ));
+                                });
+                            }
+                        });
+                    });
+                },
+            );
+        }
+
+        let animating = (target - self.shown_frac).abs() > 0.0004
+            || self.freeup_flash.map_or(false, |t| t.elapsed().as_secs_f32() < 1.3);
         ctx.request_repaint_after(std::time::Duration::from_millis(if animating { 33 } else { 1000 }));
     }
 }

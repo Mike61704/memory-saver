@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 eframe = { version = "0.31", features = ["glow"] } # egui-based window
 egui_glow = "0.31" # glow paint callbacks (corner punch)
 glow = "0.16" # raw GL for destination-out erase

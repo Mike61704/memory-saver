@@ -1748,6 +1748,7 @@ dependencies = [
  "eframe",
  "egui_glow",
  "glow",
+ "serde",
  "sysinfo",
  "windows 0.58.0",
 ]
