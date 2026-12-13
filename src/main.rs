@@ -81,7 +81,15 @@ impl AppState {
                 procs.push(ProcInfo { tier, reason, ..pi });
             }
         }
-        procs.sort_by(|a, b| b.private_bytes.cmp(&a.private_bytes));
+        // Sacred first, then the rest — each group biggest-memory-first (Mike 12-13).
+        procs.sort_by(|a, b| {
+            let rank = |t: &Tier| match t {
+                Tier::Sacred => 0u8,
+                Tier::KillableIdle => 1,
+                Tier::Gray => 2,
+            };
+            rank(&a.tier).cmp(&rank(&b.tier)).then(b.private_bytes.cmp(&a.private_bytes))
+        });
         self.procs = procs;
         self.last_refresh = std::time::Instant::now();
     }
@@ -474,11 +482,13 @@ impl eframe::App for AppState {
                                 };
                                 ui.horizontal(|ui| {
                                     ui.colored_label(col, format!("{:?}", p.tier));
-                                    ui.label(format!(
-                                        "{} · {:.1} GB",
-                                        p.name,
-                                        p.private_bytes as f64 / GB
-                                    ));
+                                    let gb = p.private_bytes as f64 / GB;
+                                    let size = if gb >= 0.05 {
+                                        format!("{:.1} GB", gb)
+                                    } else {
+                                        format!("{:.0} MB", gb * 1024.0)
+                                    };
+                                    ui.label(format!("{} · {}", p.name, size));
                                 });
                             }
                         });
