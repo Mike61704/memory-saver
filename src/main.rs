@@ -322,11 +322,18 @@ impl eframe::App for AppState {
                     (egui::Color32::from_rgb(0x3b, 0x82, 0xf6), egui::Color32::from_rgb(0x25, 0x63, 0xd1))
                 };
                 if hovered {
-                    ui.painter().rect_filled(
-                        btn_rect.expand(2.0).translate(egui::vec2(0.0, 2.0)),
-                        12.0,
-                        egui::Color32::from_rgba_premultiplied(0x3b, 0x82, 0xf6, 40),
-                    );
+                    // Symmetric halo that can't clip: the old one expanded(2) but was drawn
+                    // with the panel-content clip (glow was flush against the 20 px side
+                    // margins, so the side lobes got guillotined = "cut outside" artifact).
+                    // Raise the clip to the full panel rect and center the halo; radius +3
+                    // keeps its arcs concentric with the base button's 12 px.
+                    ui.painter()
+                        .with_clip_rect(ui.max_rect())
+                        .rect_filled(
+                            btn_rect.expand(3.0),
+                            15.0,
+                            egui::Color32::from_rgba_premultiplied(0x3b, 0x82, 0xf6, 40),
+                        );
                 }
                 paint_gradient(ui, btn_rect, 12.0, base.0, base.1);
                 let galley = ctx.fonts(|f| {
