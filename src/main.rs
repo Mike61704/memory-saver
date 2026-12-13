@@ -4,7 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod daemon;
-use daemon::{classify, ProcInfo, Tier};
+use daemon::{classify, Overrides, ProcInfo, Tier};
 use eframe::egui;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
@@ -21,6 +21,8 @@ struct AppState {
     show_preview: bool,
     freeup_flash: Option<std::time::Instant>,
     procs: Vec<ProcInfo>,
+    overrides: daemon::Overrides,
+    toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     used_gb: f64,
     total_gb: f64,
     shown_frac: f32,
@@ -38,6 +40,8 @@ impl AppState {
             show_preview: false,
             freeup_flash: None,
             procs: Vec::new(),
+            overrides: daemon::Overrides::load(),
+            toggles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             hover_timer: std::time::Instant::now(),
             used_gb: 0.0,
             total_gb: 1.0,
@@ -77,7 +81,7 @@ impl AppState {
                     tier: Tier::Gray,
                     reason: "",
                 };
-                let (tier, reason) = classify(&pi);
+                let (tier, reason) = classify(&pi, &self.overrides);
                 procs.push(ProcInfo { tier, reason, ..pi });
             }
         }
@@ -90,6 +94,7 @@ impl AppState {
             };
             rank(&a.tier).cmp(&rank(&b.tier)).then(b.private_bytes.cmp(&a.private_bytes))
         });
+        log_decisions(&procs, "auto-refresh");
         self.procs = procs;
         self.last_refresh = std::time::Instant::now();
     }
@@ -102,6 +107,37 @@ impl AppState {
             "Getting busy — idle apps available to free"
         } else {
             "Healthy — plenty of headroom"
+        }
+    }
+}
+
+/// Append the current tier decisions to %APPDATA%\memory-saver\decisions.log
+/// (blueprint: every decision logged; newest dump is the last block in the file).
+fn log_decisions(procs: &[ProcInfo], tag: &str) {
+    use std::io::Write;
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    let dir = std::path::PathBuf::from(base).join("memory-saver");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("decisions.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "=== {} {} · {} procs ===", tag, now, procs.len());
+        for p in procs.iter().take(400) {
+            let _ = writeln!(
+                f,
+                "{:?}	{}	{}	{}",
+                p.tier,
+                p.name,
+                p.private_bytes,
+                p.reason
+            );
         }
     }
 }
@@ -453,6 +489,8 @@ impl eframe::App for AppState {
         // in-viewport only; deferred viewport gives a real second native window).
         if self.show_preview {
             let procs = self.procs.clone();
+            let toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+                self.toggles.clone();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("preview"),
                 egui::ViewportBuilder::default()
@@ -481,20 +519,77 @@ impl eframe::App for AppState {
                                     Tier::Gray => egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                 };
                                 ui.horizontal(|ui| {
-                                    ui.colored_label(col, format!("{:?}", p.tier));
+                                    // tier label is the pin toggle: click flips that app
+                                    // between pinned-Sacred and pinned-not-Sacred (saved
+                                    // to overrides.json; user clicks beat pattern rules).
+                                    let btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!("{:?}", p.tier))
+                                                    .color(col),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .corner_radius(4.0)
+                                            .small(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "click to pin/unpin · {}",
+                                            p.reason
+                                        ));
+                                    if btn.clicked() {
+                                        toggles.lock().unwrap().push(p.name.clone());
+                                    }
                                     let gb = p.private_bytes as f64 / GB;
                                     let size = if gb >= 0.05 {
                                         format!("{:.1} GB", gb)
                                     } else {
                                         format!("{:.0} MB", gb * 1024.0)
                                     };
-                                    ui.label(format!("{} · {}", p.name, size));
+                                    let pinned = p.reason.contains("pinned");
+                                    let txt = if pinned {
+                                        format!("{} · {} 📌", p.name, size)
+                                    } else {
+                                        format!("{} · {}", p.name, size)
+                                    };
+                                    ui.label(txt);
                                 });
                             }
                         });
                     });
                 },
             );
+            // drain pending pin toggles from the preview window and persist
+            {
+                let pending: Vec<String> = self.toggles.lock().unwrap().drain(..).collect();
+                if !pending.is_empty() {
+                    for name in pending {
+                        let now_sacred = self
+                            .procs
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case(&name) && p.tier == Tier::Sacred);
+                        self.overrides.toggle(&name, now_sacred);
+                    }
+                    self.overrides.save();
+                    log_decisions(&self.procs, "after-pin-toggle");
+                    // re-classify in place so the list re-sorts immediately
+                    for p in self.procs.iter_mut() {
+                        let (t, r) = classify(p, &self.overrides);
+                        p.tier = t;
+                        p.reason = r;
+                    }
+                    self.procs.sort_by(|a, b| {
+                        let rank = |t: &Tier| match t {
+                            Tier::Sacred => 0u8,
+                            Tier::KillableIdle => 1,
+                            Tier::Gray => 2,
+                        };
+                        rank(&a.tier)
+                            .cmp(&rank(&b.tier))
+                            .then(b.private_bytes.cmp(&a.private_bytes))
+                    });
+                }
+            }
         }
 
         let animating = (target - self.shown_frac).abs() > 0.0004
