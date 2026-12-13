@@ -13,6 +13,8 @@ struct AppState {
     total_gb: f64,
     shown_frac: f32,
     last_refresh: std::time::Instant,
+    // physical-px offset from window outer top-left to the cursor, fixed at grab time
+    grab_offset: Option<egui::Vec2>,
 }
 
 impl AppState {
@@ -22,6 +24,7 @@ impl AppState {
             total_gb: 1.0,
             shown_frac: 0.0,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            grab_offset: None,
         };
         app.sample();
         app.shown_frac = (app.used_gb / app.total_gb) as f32;
@@ -110,20 +113,36 @@ impl eframe::App for AppState {
             )
             .show(ctx, |ui| {
                 // Whole-card drag to move (added first so the X and Free up widgets,
-                // laid out later, still get clicks). Manual move via OuterPosition
-                // — works regardless of StartDrag support.
+                // laid out later, still get clicks). Manual move via OuterPosition:
+                // grab offset is captured once at press from GLOBAL cursor vs outer
+                // rect, so the window can't drift or rubber-band mid-drag.
                 let panel_rect = ui.max_rect();
                 let bg = ui
                     .interact(panel_rect, egui::Id::new("bg_drag"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::Grab);
                 if bg.hovered() {
-                    ctx.request_repaint(); // keep drag + debug live while mouse is on the card
+                    ctx.request_repaint(); // keep drag state live while mouse is on the card
                 }
-                if bg.dragged_by(egui::PointerButton::Primary) {
-                    let d = bg.drag_delta() * ctx.pixels_per_point();
-                    if let Some(pos) = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)) {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos + d));
+                let scale = ctx.pixels_per_point();
+                if bg.is_pointer_button_down_on() {
+                    // egui pointer pos is window-logical; outer_rect is physical.
+                    // Work entirely in physical px: cursor_global_phys = inner_origin + hover*scale.
+                    let curs = ctx.input(|i| {
+                        let hover = i.pointer.hover_pos()?;
+                        let inner = i.viewport().inner_rect?; // physical px origin of egui's (0,0)
+                        Some(egui::pos2(inner.min.x + hover.x * scale, inner.min.y + hover.y * scale))
+                    });
+                    let outer = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+                    if let (Some(c), Some(o)) = (curs, outer) {
+                        if bg.drag_started_by(egui::PointerButton::Primary) {
+                            self.grab_offset = Some(c - o);
+                        }
+                        if let Some(off) = self.grab_offset {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(c - off));
+                        }
                     }
+                } else {
+                    self.grab_offset = None;
                 }
 
                 ui.horizontal(|ui| {
