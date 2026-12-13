@@ -354,28 +354,11 @@ impl eframe::App for AppState {
                     self.btn_t = ht;
                     ctx.request_repaint(); // keep the tween loop alive while animating
                 }
-                let hovered = ht > 0.01;
 
-                // Soft outer halo: generous alpha, concentric arcs (radius grows with the
-                // rect), full-panel clip so it never gets sliced at the margins.
-                if hovered {
-                    // Three stacked bands = actual falloff. The single expand(3) band left
-                    // only 1 translucent px visible past the grown face (measured: a hard
-                    // 70,111,165 line above the 77,147,247 face) — a thin 1 px band at any
-                    // alpha reads as an OUTLINE, not a glow. Wide->narrow alphas escalate
-                    // so the sum falls off smoothly over 6 px (premul bug fixed prior).
-                    let painter = ui.painter().with_clip_rect(ui.max_rect());
-                    for (exp, a) in [(6.0_f32, 16.0_f32), (4.0, 26.0), (2.0, 40.0)] {
-                        painter.rect_filled(
-                            btn_rect.expand(exp * ht),
-                            12.0 + exp * ht,
-                            egui::Color32::from_rgba_unmultiplied(
-                                0x60, 0xa5, 0xfa, (a * ht) as u8,
-                            ),
-                        );
-                    }
-                }
-
+                // No halo/glow AT ALL (third iteration's verdict, Mike's screenshots):
+                // any translucent band around a flat card reads as a fuzzy line on top and
+                // bottom edges whose rounded offsets make it stop short of the corners.
+                // Hover feedback = the face growing + brightening alone.
                 // The button face itself lifts: scale up slightly and brighten the gradient
                 // toward a lighter blue on hover, so there is no "base square" left visible
                 // outside the new fill — it IS the animation.
