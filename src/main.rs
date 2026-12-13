@@ -103,10 +103,29 @@ impl eframe::App for AppState {
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(0x1b, 0x1d, 0x22))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2c, 0x2f, 0x36)))
                     .corner_radius(14.0)
+                    .outer_margin(egui::Margin::same(3))
                     .inner_margin(egui::Margin::symmetric(20, 18)),
             )
             .show(ctx, |ui| {
+                // Whole-card drag to move (added first so the X and Free up widgets,
+                // laid out later, still get clicks). Manual move via OuterPosition
+                // — works regardless of StartDrag support.
+                let panel_rect = ui.max_rect();
+                let bg = ui
+                    .interact(panel_rect, egui::Id::new("bg_drag"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+                if bg.hovered() {
+                    ctx.request_repaint(); // keep drag + debug live while mouse is on the card
+                }
+                if bg.dragged_by(egui::PointerButton::Primary) {
+                    let d = bg.drag_delta() * ctx.pixels_per_point();
+                    if let Some(pos) = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos + d));
+                    }
+                }
+
                 ui.horizontal(|ui| {
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.5, egui::Color32::from_rgb(0x3d, 0xdc, 0x84));
@@ -116,6 +135,23 @@ impl eframe::App for AppState {
                             .strong()
                             .color(egui::Color32::from_rgb(0x9a, 0x9f, 0xa9)),
                     );
+                    // window is borderless, so we own the close button (far right)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("✕").size(13.0).color(egui::Color32::from_rgb(0x9a, 0x9f, 0xa9)),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(22.0, 18.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
                 });
                 ui.add_space(14.0);
 
@@ -232,8 +268,10 @@ impl eframe::App for AppState {
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([380.0, 270.0])
+            .with_inner_size([380.0, 288.0])
             .with_resizable(false)
+            .with_decorations(false) // borderless: the rounded card IS the window
+            .with_transparent(true)  // corners outside the card radius show desktop
             .with_title("Memory Saver"),
         ..Default::default()
     };
