@@ -365,7 +365,13 @@ impl eframe::App for AppState {
                         .rect_filled(
                             halo_rect,
                             12.0 + 3.0 * ht,
-                            egui::Color32::from_rgba_premultiplied(0x60, 0xa5, 0xfa, (70.0 * ht) as u8),
+                            // UNmultiplied on purpose: with from_rgba_premultiplied,
+                            // RGB 96/165/250 at alpha 70 is invalid premul (channels >
+                            // alpha), and egui's blend ADDs the raw channels to the bg
+                            // instead of lerping -> the halo rendered as a bright opaque
+                            // ring (measured 116,186,255 over card 27,29,34 vs the face's
+                            // 77,147,247) = the "outline" artifact Mike screenshotted.
+                            egui::Color32::from_rgba_unmultiplied(0x60, 0xa5, 0xfa, (70.0 * ht) as u8),
                         );
                 }
 
