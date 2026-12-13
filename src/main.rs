@@ -138,11 +138,12 @@ fn log_decisions(procs: &[ProcInfo], tag: &str) {
         for p in procs.iter().take(400) {
             let _ = writeln!(
                 f,
-                "{:?}	{}	{}	{}",
+                "{:?}	{}	{}	{}\t{}",
                 p.tier,
                 p.name,
                 p.private_bytes,
-                p.reason
+                p.reason,
+                p.exe_path.clone().unwrap_or_default()
             );
         }
     }

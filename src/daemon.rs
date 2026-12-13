@@ -31,8 +31,33 @@ const SYSTEM_PROCESSES: &[&str] = &[
     "explorer",
 ];
 
+// Windows service processes that lack a ".service" name suffix and so need the
+// explicit list. Everything ELSE service-ish is caught by the name-suffix and
+// image-path rules in classify() (audit 12-13: MsMpEng/ctfmon/audiodg/LogonUI/
+// spoolsv/rdpclip/vmware-authd et al. were sitting in Gray — too risky).
+const WIN_SERVICES: &[&str] = &[
+    "mpcmdrun", "mpdefender", "mpdefendercoreservice", "nisrv", "defenderaiplatformhost",
+    "defendersessionhelper", "microsoftsecurityapp", "securityhealthservice", "securityhealthhost",
+    "ctfmon", "tabtip", "textinputhost", "vctip", "inputapp", "chsime", "useroobebroker", "appactions",
+    "audiodg", "rtkaudioservice64", "audiosrv",
+    "logonui", "logontask", "ngciso", "lsaiso",
+    "spoolsv", "searchprotocolhost", "searchfilterhost", "dashost", "wmiprvse", "unsecapp",
+    "wmiapsrv",  "mctray", "schedule",
+    "rdpclip", "rdpinput", "rdpdriveshare", "termservice", "umrsv",
+    "vmware-authd", "vmware-usbarbitrator64", "vmnat", "vmnetdhcp", "vmware-vmx", "vmware-tray",
+    "runtimebroker", "backgroundtaskhost", "taskhostw",
+    // audit pass 2 (12-13): MsMpEng was the scarcest miss in the Gray list.
+    "msmpeng", "nissrv", "wudfhost", "searchindexer", "aggregatorhost", "dllhost", "conhost",
+    "rtkauduservice", "wlanext", "wmiregistrationservice", "wmiapsrv", "schedul2",
+    "widget", "xbox", "gaming", "crossdevice", "yourphone", "startmenu", "microsoftstart",
+    "phoneexperience", "surfacebroker", "officeclicktorun", "gameinput",
+    // NVIDIA display driver host: killing it blacks the screen for seconds while
+    // the driver stack reloads. Vendor, but not something a "Free up" should do silently.
+    "nvdisplay", "nvcontainer",
+];
+
 // default sacred patterns (name substrings / path prefixes), matched case-insensitive.
-const SACRED_NAMES: &[&str] = &["strata", "llama", "comfyui", "python", "hermes", "vnc-vm"];
+const SACRED_NAMES: &[&str] = &["strata", "llama", "comfyui", "python", "hermes", "vnc-vm", "cua-driver"];
 const SACRED_PATH_PREFIXES: &[&str] = &[
     r"C:\AI\lane27b",
     r"C:\AI\llama2070",
@@ -95,8 +120,23 @@ pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
         return (Tier::Gray, "pinned not sacred by user");
     }
     // exact-name system process check BEFORE everything else (no substring slop)
-    if SYSTEM_PROCESSES.iter().any(|s| lower_name == *s || lower_name == format!("{s}.exe")) {
+    let stem = lower_name.trim_end_matches(".exe");
+    if SYSTEM_PROCESSES.iter().any(|s| stem == *s) {
         return (Tier::Sacred, "windows system process");
+    }
+    if WIN_SERVICES.iter().any(|s| stem.starts_with(s)) {
+        return (Tier::Sacred, "windows service");
+    }
+    if stem.ends_with(".service") || stem.ends_with("service") || stem.ends_with("svc")
+        || stem.ends_with("services")
+    {
+        return (Tier::Sacred, "windows service");
+    }
+    if let Some(path) = &p.exe_path {
+        let lp = path.to_lowercase();
+        if lp.starts_with(r"c:\windows\") && !lp.starts_with(r"c:\windows\temp") {
+            return (Tier::Sacred, "windows OS binary");
+        }
     }
     if let Some(path) = &p.exe_path {
         let lp = path.to_lowercase();
