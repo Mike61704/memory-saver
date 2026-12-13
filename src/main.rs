@@ -295,8 +295,7 @@ impl eframe::App for AppState {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            // M1 preview: no daemon yet; Free up flashes a note instead of closing.
-                            self.freeup_flash = Some(std::time::Instant::now());
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
                 });
@@ -372,24 +371,21 @@ impl eframe::App for AppState {
                 }
 
                 ui.add_space(8.0);
-                let flashing = self.freeup_flash.map_or(false, |t| t.elapsed().as_secs_f32() < 1.2);
-                if flashing {
-                    ui.label(
-                        egui::RichText::new("Preview only — closing lands in M2")
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(0x60, 0xa5, 0xfa)),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new(self.status_line())
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98)),
-                    );
-                }
+                ui.label(
+                    egui::RichText::new(self.status_line())
+                        .size(13.0)
+                        .color(egui::Color32::from_rgb(0x8b, 0x8f, 0x98)),
+                );
                 ui.add_space(14.0);
 
                 let btn_h = 44.0;
                 let (btn_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), btn_h), egui::Sense::click());
+                if resp.clicked() {
+                    // Free up opens the tier preview (blueprint M2 flow: Free up ->
+                    // list -> confirm). Actual closing wires in after the idle detector.
+                    self.show_preview = !self.show_preview;
+                    ctx.request_repaint();
+                }
                 // Hover state is tweened (t ~ 12 fps steps over ~150 ms) so the effect
                 // fades in/out instead of snapping — Mike's "offset / square under it"
                 // complaint was the old version drawing a translucent halo that only peeked
@@ -439,7 +435,7 @@ impl eframe::App for AppState {
 
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("M1 preview · classification lands in M2")
+                    egui::RichText::new("M2 preview · Free up opens the tier list")
                         .small()
                         .color(egui::Color32::from_rgb(0x5c, 0x61, 0x6a)),
                 );
