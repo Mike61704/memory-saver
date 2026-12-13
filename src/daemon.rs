@@ -28,6 +28,7 @@ const SYSTEM_PROCESSES: &[&str] = &[
     "system", "registry", "memory compression", "secure system", "idle",
     "smss", "csrss", "wininit", "services", "lsass", "svchost", "winlogon",
     "dwm", "fontdrvhost", "session manager", "wmiprvse", "sihclient",
+    "explorer",
 ];
 
 // default sacred patterns (name substrings / path prefixes), matched case-insensitive.

@@ -592,7 +592,7 @@ impl eframe::App for AppState {
                                     members.len(),
                                     tot
                                 ))
-                                .default_open(g != "System" && g != "Not sacred");
+                                .default_open(g == "Not sacred");
                                 hdr.show(ui, |ui| rows(ui, &members));
                             }
                         });
