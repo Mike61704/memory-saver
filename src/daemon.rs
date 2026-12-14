@@ -62,11 +62,21 @@ const WIN_SERVICES: &[&str] = &[
 ];
 
 // default sacred patterns (name substrings / path prefixes), matched case-insensitive.
-const SACRED_NAMES: &[&str] = &["strata", "llama", "comfyui", "python", "hermes", "vnc-vm", "cua-driver"];
+// Hypervisor lesson (Mike 12-14, RBFCU work VM down): a VM is not one process.
+// Pinning vmware.exe + tpm2emu.exe still lost the guest when the EMERGENCY
+// sweep hit mksSandbox.exe (display/device emulation). So the whole family is
+// sacred by INSTALL PATH, plus Hyper-V's workers by name (their paths resolve
+// to nothing useful). Any future VMware helper is protected automatically.
+const SACRED_NAMES: &[&str] = &[
+    "strata", "llama", "comfyui", "python", "hermes", "vnc-vm", "cua-driver", "vmmem", "vmwp",
+    "mksandbox",
+];
 const SACRED_PATH_PREFIXES: &[&str] = &[
     r"C:\AI\lane27b",
     r"C:\AI\llama2070",
     r"C:\AI\neuralcompanion",
+    r"C:\Program Files\VMware\",
+    r"C:\Program Files\Oracle\VirtualBox\",
 ];
 
 // user pins from the preview window, stored lowercase for stable matching.
@@ -229,5 +239,47 @@ mod pin_tests {
         o.remove("GONE.EXE");
         assert_eq!(o.sacred, vec!["keep.exe".to_string()]);
         assert!(o.not_sacred.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+    fn pi(name: &str, path: Option<&str>) -> ProcInfo {
+        ProcInfo {
+            pid: 1,
+            name: name.into(),
+            exe_path: path.map(|p| p.into()),
+            private_bytes: 0,
+            tier: Tier::Gray,
+            reason: "",
+            cpu: 0.0,
+            idle_for_secs: 99999,
+            has_window: false,
+        }
+    }
+    #[test]
+    fn vmware_family_is_sacred_by_path() {
+        // the 12-14 incident process
+        let (t, _) = classify(
+            &pi(
+                "mksSandbox.exe",
+                Some(r"C:\Program Files\VMware\VMware Workstation\x64\mksSandbox.exe"),
+            ),
+            &Overrides::default(),
+        );
+        assert_eq!(t, Tier::Sacred, "mksSandbox must never be sweep-eligible");
+        let (t2, _) = classify(
+            &pi("some-future-helper.exe", Some(r"C:\Program Files\VMware\VMware Workstation\helper.exe")),
+            &Overrides::default(),
+        );
+        assert_eq!(t2, Tier::Sacred, "whole VMware install = sacred");
+    }
+    #[test]
+    fn hyperv_workers_sacred_by_name() {
+        let (t, _) = classify(&pi("vmmem", None), &Overrides::default());
+        assert_eq!(t, Tier::Sacred);
+        let (t2, _) = classify(&pi("vmwp.exe", None), &Overrides::default());
+        assert_eq!(t2, Tier::Sacred);
     }
 }
