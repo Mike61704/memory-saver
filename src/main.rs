@@ -26,6 +26,9 @@ struct AppState {
     // M4+ (Mike 12-13): blue-only reclaims pennies on 128 GB; AGGRESSIVE mode
     // also WM_CLOSEs windowed Gray apps untouched for idle_secs (busy or not).
     aggr: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // M4 results feedback (Mike 12-13): every click explains itself on the card
+    // AND persists as a "last run" line in the preview.
+    free_note: std::sync::Arc<std::sync::Mutex<String>>,
     procs: Vec<ProcInfo>,
     overrides: daemon::Overrides,
     toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -58,6 +61,7 @@ impl AppState {
             force_until: None,
             free_taps: None,
             aggr: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(load_aggressive())),
+            free_note: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             procs: Vec::new(),
             overrides: daemon::Overrides::load(),
             toggles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -115,24 +119,36 @@ impl AppState {
             .map(|p| (p.pid, p.name.clone(), p.private_bytes))
             .collect();
         let tot_gb: f64 = blue.iter().map(|b| b.2 as f64 / GB).sum();
+        // context counts so "nothing happened" always explains WHY (12-13)
+        let bg = self.procs.iter().filter(|p| p.tier == Tier::Gray && !p.has_window);
+        let (bg_n, bg_gb) = {
+            let v: Vec<_> = bg.collect();
+            (
+                v.len(),
+                v.iter().map(|p| p.private_bytes as f64 / GB).sum::<f64>(),
+            )
+        };
+        let recent_n = self
+            .procs
+            .iter()
+            .filter(|p| p.tier == Tier::Gray && p.has_window)
+            .count();
         if blue.is_empty() {
-            self.free_msg = Some(if aggr {
-                "Nothing idle to free (aggressive on)".to_string()
-            } else {
-                "Nothing idle to free".to_string()
-            });
-            self.freeup_flash = Some(now);
+            let msg = format!(
+                "Nothing idle - {} bg apps off-limits, {} windows in use",
+                bg_n, recent_n
+            );
+            self.set_free_msg(msg, now);
             self.force_until = None;
             return;
         }
         if tot_gb < MIN_RECLAIM_GB && self.force_until.map_or(true, |t| now > t) {
             self.force_until = Some(now + std::time::Duration::from_secs(5));
             self.free_taps = Some(now);
-            self.free_msg = Some(format!(
-                "Only {:.1} GB idle — click again to free anyway",
-                tot_gb
-            ));
-            self.freeup_flash = Some(now);
+            self.set_free_msg(
+                format!("Only {:.2} GB idle - click again to force", tot_gb),
+                now,
+            );
             return;
         }
         self.force_until = None;
@@ -160,8 +176,20 @@ impl AppState {
                 closed += 1;
             }
         }
-        self.free_msg = Some(format!("Freeing {} idle apps · {:.1} GB", closed, tot_gb));
+        self.set_free_msg(
+            format!(
+                "Closing {} apps · {:.1} GB ({} bg apps stay by design)",
+                closed, tot_gb, bg_n
+            ),
+            now,
+        );
+    }
+
+    /// one funnel for all Free-up feedback: card flash + preview "last run" line
+    fn set_free_msg(&mut self, msg: String, now: std::time::Instant) {
+        self.free_msg = Some(msg.clone());
         self.freeup_flash = Some(now);
+        *self.free_note.lock().unwrap() = msg;
     }
 
     fn sample(&mut self) {
@@ -792,6 +820,7 @@ impl eframe::App for AppState {
             let toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
                 self.toggles.clone();
             let aggr_arc = self.aggr.clone();
+            let free_note = self.free_note.clone();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("preview"),
                 egui::ViewportBuilder::default()
@@ -824,6 +853,29 @@ impl eframe::App for AppState {
                                 .color(egui::Color32::GRAY),
                             );
                         });
+                        // results feedback + honest scope readout (Mike 12-13)
+                        let note = free_note.lock().unwrap().clone();
+                        if !note.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("Last Free up: {}", note))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(0x9a, 0xd1, 0xa0)),
+                            );
+                        }
+                        let bg: Vec<&ProcInfo> = procs
+                            .iter()
+                            .filter(|p| p.tier == Tier::Gray && !p.has_window)
+                            .collect();
+                        let bg_gb: f64 = bg.iter().map(|p| p.private_bytes as f64 / GB).sum();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} headless procs · {:.1} GB - no window, off-limits by design",
+                                bg.len(),
+                                bg_gb
+                            ))
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!("{} processes", procs.len()))
