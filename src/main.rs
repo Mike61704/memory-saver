@@ -23,6 +23,9 @@ struct AppState {
     free_msg: Option<String>,
     force_until: Option<std::time::Instant>,
     free_taps: Option<std::time::Instant>,
+    // M4+ (Mike 12-13): blue-only reclaims pennies on 128 GB; AGGRESSIVE mode
+    // also WM_CLOSEs windowed Gray apps untouched for idle_secs (busy or not).
+    aggr: std::sync::Arc<std::sync::atomic::AtomicBool>,
     procs: Vec<ProcInfo>,
     overrides: daemon::Overrides,
     toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -54,6 +57,7 @@ impl AppState {
             free_msg: None,
             force_until: None,
             free_taps: None,
+            aggr: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(load_aggressive())),
             procs: Vec::new(),
             overrides: daemon::Overrides::load(),
             toggles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -92,15 +96,30 @@ impl AppState {
         if self.free_taps.map_or(true, |t| now.duration_since(t).as_secs_f64() > 5.0) {
             self.free_taps = Some(now); // first tap of a possible confirm sequence
         }
+        use std::sync::atomic::Ordering;
+        let aggr = self.aggr.load(Ordering::Relaxed);
+        let idle_gate = daemon::idle_secs();
+        // blue tier always; aggressive adds windowed Gray that has been UNFOCUSED
+        // past the idle line (CPU no longer a gate — "you haven't touched it" wins)
         let blue: Vec<(u32, String, u64)> = self
             .procs
             .iter()
-            .filter(|p| p.tier == Tier::KillableIdle)
+            .filter(|p| {
+                p.tier == Tier::KillableIdle
+                    || (aggr
+                        && p.tier == Tier::Gray
+                        && p.has_window
+                        && p.idle_for_secs >= idle_gate)
+            })
             .map(|p| (p.pid, p.name.clone(), p.private_bytes))
             .collect();
         let tot_gb: f64 = blue.iter().map(|b| b.2 as f64 / GB).sum();
         if blue.is_empty() {
-            self.free_msg = Some("Nothing idle to free".to_string());
+            self.free_msg = Some(if aggr {
+                "Nothing idle to free (aggressive on)".to_string()
+            } else {
+                "Nothing idle to free".to_string()
+            });
             self.freeup_flash = Some(now);
             self.force_until = None;
             return;
@@ -245,6 +264,22 @@ impl AppState {
             "Healthy — plenty of headroom"
         }
     }
+}
+
+/// aggressive-mode pref persists across restarts (same dir as overrides.json)
+fn settings_path() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    let dir = std::path::PathBuf::from(base).join("memory-saver");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("settings.json")
+}
+fn load_aggressive() -> bool {
+    std::fs::read_to_string(settings_path())
+        .map(|s| s.replace(' ', "").contains("\"aggressive\":true"))
+        .unwrap_or(false)
+}
+fn save_aggressive(v: bool) {
+    let _ = std::fs::write(settings_path(), format!("{{\"aggressive\":{}}}", v));
 }
 
 /// M4: every close attempt is logged (blueprint: log every decision).
@@ -719,7 +754,11 @@ impl eframe::App for AppState {
                 ui.label(
                     egui::RichText::new(
                         if self.freeup_flash.map_or(true, |t| t.elapsed().as_secs_f32() > 4.0) {
-                            "M4 · Free up closes idle apps · click a tier to pin"
+                            if self.aggr.load(std::sync::atomic::Ordering::Relaxed) {
+                                "M4 · AGGRESSIVE — idle windowed apps too · click a tier to pin"
+                            } else {
+                                "M4 · Free up closes idle apps · click a tier to pin"
+                            }
                         } else {
                             self.free_msg.as_deref().unwrap_or("M4 · Free up closes idle apps")
                         },
@@ -735,6 +774,7 @@ impl eframe::App for AppState {
             let procs = self.procs.clone();
             let toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
                 self.toggles.clone();
+            let aggr_arc = self.aggr.clone();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("preview"),
                 egui::ViewportBuilder::default()
@@ -750,6 +790,24 @@ impl eframe::App for AppState {
                     }),
                 move |ctx, _class| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut aggr =
+                            aggr_arc.load(std::sync::atomic::Ordering::Relaxed);
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut aggr, "AGGRESSIVE — also close idle windowed apps").changed() {
+                                aggr_arc.store(aggr, std::sync::atomic::Ordering::Relaxed);
+                                save_aggressive(aggr);
+                            }
+                            ui.label(
+                                egui::RichText::new(if aggr {
+                                    "even busy ones you haven't touched in 10 min"
+                                } else {
+                                    "blue tier only"
+                                })
+                                .small()
+                                .color(egui::Color32::GRAY),
+                            );
+                        });
+                        ui.separator();
                         ui.label(
                             egui::RichText::new(format!("{} processes", procs.len()))
                                 .small()

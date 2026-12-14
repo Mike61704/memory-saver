@@ -151,6 +151,14 @@ closing actually reclaims.
 
 Auto-freer (scheduled/idle-triggered) is explicitly **out of scope** until M5 has earned its keep.
 
+### Scope decisions (12-13, Mike)
+
+- M2 + M3 shipped in one pass: the preview viewport IS the report (group headers carry "N procs · X GB").
+- M4 shipped: WM_CLOSE the idle tier, 0.5 GB floor with second-click force, FREEUP lines in decisions.log, eased bar drop.
+- **AGGRESSIVE mode** (preview checkbox, persisted): also close *windowed* Gray apps unfocused past the idle line, busy or not. This is the only cleaning tier we ship — measured ceiling ~2-3 GB safe on this box.
+- **Dropped for safety** (Mike 12-13): headless service stopping (ASUS/Logi/Adobe ~1.9 GB — needs SCM-stop semantics, no window to close) and "pause the AI lane" one-click. Both stay ideas; the lane number may still appear report-only in M5 polish, nothing more.
+- Idle CPU test uses an EMA-smoothed percent — instant cpu flickers on periodic browser/agent work; blue must mean SUSTAINED quiet.
+
 ## UI open questions (answered 12-12)
 
 - Bar = consumed vs. available? (Mike said "gigabytes consumed" — confirm the bar fills as it's used, drops when freed.)
