@@ -60,7 +60,7 @@ It arms on the first click (turns bright red, counts down silently), fires on th
 
 ## Try it
 
-Grab `memory-saver.exe` from [Releases](../../releases), run it, done. The card appears; right-click it for the preview; the ✕ quits. Nothing installs, nothing lingers.
+Grab `memory-saver.exe` from [Releases](https://github.com/Mike61704/memory-saver/releases), run it, done. The card appears; right-click it for the preview; the ✕ quits. Nothing installs, nothing lingers.
 
 Build from source:
 
