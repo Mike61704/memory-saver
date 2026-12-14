@@ -46,9 +46,10 @@ The rules that make it safe to click:
 
 - **The card** — borderless, rounded, always on top, drags from anywhere. Live RAM gauge, honest footer text, and one blue **Free up** button.
 - **AGGRESSIVE mode** — widens the net: idle windowed apps get closed even when their CPU looks busy.
-- **The preview** — right-click the card for a borderless census panel: every process, tiered, grouped, sized. Pin any app Sacred with one click, and it remembers.
+- **The preview** — right-click the card for a borderless census panel: every process, tiered, grouped, sized. Pin any app with one click on its tier badge, and it remembers — the 📌 (or a second click) un-pins and lets the row drop back to whatever the rules say.
 - **The EMERGENCY lever** — two-click arm/fire that closes *all* non-Sacred processes, headless ones included. Graceful close for windowed apps, termination for the rest.
 - **Receipts, always** — every close is logged with name, size, and method. Silence is not an option in this UI.
+- **A place in the tray** — the **—** button next to the ✕ hides the whole app into the notification area. The daemon keeps freeing memory in the background; click the gauge icon to bring the windows back, right-click for Open / Quit.
 
 <p>
   <img src="docs/screens/card.png" width="340" alt="The Memory Saver card"/>
@@ -63,7 +64,7 @@ It arms on the first click (turns bright red, counts down silently), fires on th
 
 ## Try it
 
-Grab `memory-saver.exe` from [Releases](https://github.com/Mike61704/memory-saver/releases), run it, done. The card appears; right-click it for the preview; the ✕ quits. Nothing installs, nothing lingers.
+Grab `memory-saver.exe` from [Releases](https://github.com/Mike61704/memory-saver/releases), run it, done. The card appears; right-click it for the preview; **—** minimizes to the system tray; the ✕ quits. Nothing installs, nothing lingers.
 
 Build from source:
 
