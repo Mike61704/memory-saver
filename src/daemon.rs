@@ -105,13 +105,29 @@ impl Overrides {
     /// row's displayed tier; pinned rows flip their pin, auto rows gain the opposite pin.
     pub fn toggle(&mut self, name: &str, is_sacred_now: bool) {
         let lower = name.to_lowercase();
+        // v0.4.3 (Mike: "I cannot un-pin something"): clicking the badge of a
+        // row the USER pinned now REMOVES the override — the row returns to
+        // its automatic category instead of being pinned to the opposite side.
+        // Net-zero clicks for the whole round trip; pinning an automatic row
+        // still pins the opposite of what is displayed (M2 rule preserved).
+        let was_pinned = self.sacred.iter().any(|x| x.eq_ignore_ascii_case(&lower))
+            || self.not_sacred.iter().any(|x| x.eq_ignore_ascii_case(&lower));
         self.sacred.retain(|s| !s.eq_ignore_ascii_case(&lower));
         self.not_sacred.retain(|s| !s.eq_ignore_ascii_case(&lower));
+        if was_pinned {
+            return;
+        }
         if is_sacred_now {
             self.not_sacred.push(lower);
         } else {
             self.sacred.push(lower);
         }
+    }
+    /// Drop any pin for this name, period (the 📌 button).
+    pub fn remove(&mut self, name: &str) {
+        let lower = name.to_lowercase();
+        self.sacred.retain(|s| !s.eq_ignore_ascii_case(&lower));
+        self.not_sacred.retain(|s| !s.eq_ignore_ascii_case(&lower));
     }
 }
 
@@ -176,4 +192,42 @@ pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
         return (Tier::KillableIdle, "window idle >= 10 min, CPU sustained quiet");
     }
     (Tier::Gray, "background / recently used")
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::Overrides;
+    // v0.4.3 contract (Mike: "I cannot un-pin something"):
+    // badge click on a PINNED row must REMOVE the override (row drops back to
+    // its automatic category), never re-pin it to the opposite side.
+    #[test]
+    fn pin_then_badge_click_unpins() {
+        let mut o = Overrides { sacred: vec![], not_sacred: vec![] };
+        o.toggle("foo.exe", false); // auto-killable row clicked -> pinned sacred
+        assert_eq!(o.sacred, vec!["foo.exe".to_string()]);
+        o.toggle("foo.exe", true); // pinned row clicked -> unpin entirely
+        assert!(o.sacred.is_empty() && o.not_sacred.is_empty());
+    }
+    #[test]
+    fn auto_sacred_row_drops_then_restores() {
+        let mut o = Overrides { sacred: vec![], not_sacred: vec![] };
+        o.toggle("bar.exe", true); // auto-sacred clicked -> pinned NOT sacred
+        assert_eq!(o.not_sacred, vec!["bar.exe".to_string()]);
+        o.toggle("bar.exe", false); // pinned row clicked -> back to rules (sacred)
+        assert!(o.sacred.is_empty() && o.not_sacred.is_empty());
+    }
+    #[test]
+    fn pin_button_removes_regardless_of_side() {
+        let mut o = Overrides { sacred: vec!["a.exe".into()], not_sacred: vec!["b.exe".into()] };
+        o.remove("A.EXE");
+        o.remove("b.exe");
+        assert!(o.sacred.is_empty() && o.not_sacred.is_empty());
+    }
+    #[test]
+    fn remove_is_case_insensitive_and_targeted() {
+        let mut o = Overrides { sacred: vec!["keep.exe".into()], not_sacred: vec!["gone.exe".into()] };
+        o.remove("GONE.EXE");
+        assert_eq!(o.sacred, vec!["keep.exe".to_string()]);
+        assert!(o.not_sacred.is_empty());
+    }
 }
