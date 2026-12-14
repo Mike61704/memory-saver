@@ -97,6 +97,7 @@ impl AppState {
             self.free_taps = Some(now); // first tap of a possible confirm sequence
         }
         use std::sync::atomic::Ordering;
+        log_click_line();
         let aggr = self.aggr.load(Ordering::Relaxed);
         let idle_gate = daemon::idle_secs();
         // blue tier always; aggressive adds windowed Gray that has been UNFOCUSED
@@ -263,6 +264,22 @@ impl AppState {
         } else {
             "Healthy — plenty of headroom"
         }
+    }
+}
+
+/// click diagnostics: did free_up even run? (scripted-click debugging 12-13)
+fn log_click_line() {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(settings_path().with_file_name("clicks.log"))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "CLICK\t{}", now);
     }
 }
 
