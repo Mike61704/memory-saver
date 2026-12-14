@@ -23,6 +23,11 @@ struct AppState {
     procs: Vec<ProcInfo>,
     overrides: daemon::Overrides,
     toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    // idle detector state (M2 close-out 12-13)
+    psys: System,
+    fg_last: std::collections::HashMap<u32, std::time::Instant>,
+    boot: std::time::Instant,
+    last_sig: String,
     used_gb: f64,
     total_gb: f64,
     shown_frac: f32,
@@ -42,6 +47,13 @@ impl AppState {
             procs: Vec::new(),
             overrides: daemon::Overrides::load(),
             toggles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            psys: System::new_with_specifics(
+                RefreshKind::nothing()
+                    .with_processes(sysinfo::ProcessRefreshKind::nothing().with_memory().with_cpu()),
+            ),
+            fg_last: std::collections::HashMap::new(),
+            boot: std::time::Instant::now(),
+            last_sig: String::new(),
             hover_timer: std::time::Instant::now(),
             used_gb: 0.0,
             total_gb: 1.0,
@@ -56,41 +68,64 @@ impl AppState {
     }
 
     fn sample(&mut self) {
+        use sysinfo::{ProcessesToUpdate, ProcessRefreshKind};
         let sys = System::new_with_specifics(
             RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
         );
         self.total_gb = sys.total_memory() as f64 / GB;
         self.used_gb = sys.used_memory() as f64 / GB;
-        // M2: enumerate + classify processes on each RAM refresh tick.
+
+        // persistent process System so cpu_usage() has real deltas between ticks
+        self.psys
+            .refresh_processes(ProcessesToUpdate::All, true);
+
+        // who owns the foreground window right now (idle detector input)
+        let fgpid = foreground_pid();
+        let now = std::time::Instant::now();
+        let windowed = windowed_pids();
+
         let mut procs = Vec::new();
         {
-            use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System as SysSystem};
-            let mut sys = SysSystem::new_with_specifics(
-                sysinfo::RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().with_memory()),
-            );
-            sys.refresh_processes(ProcessesToUpdate::All, true);
             let me = sysinfo::Pid::from_u32(std::process::id());
-            for (pid, p) in sys.processes() {
-                // blueprint self-invisibility (locked 12-12): Memory Saver's own
-                // process is filtered out of every list entirely.
+            for (pid, p) in self.psys.processes() {
+                // blueprint self-invisibility (locked 12-12): filter own pid entirely
                 if *pid == me {
                     continue;
                 }
+                let pidu = pid.as_u32();
+                let idle_for = self
+                    .fg_last
+                    .get(&pidu)
+                    .map(|t| now.duration_since(*t).as_secs())
+                    .unwrap_or_else(|| now.duration_since(self.boot).as_secs());
                 let exe = p.exe().map(|s| s.to_string_lossy().into_owned());
                 let name = p.name().to_string_lossy().into_owned();
-                let pb = p.memory(); // bytes via sysinfo 0.32
+                // blueprint metric of record: PRIVATE bytes (GetProcessMemoryInfo);
+                // working set flatters reclaim because shared pages never come back.
+                let pb = private_bytes(pidu).unwrap_or_else(|| p.memory());
                 let pi = ProcInfo {
-                    pid: pid.as_u32(),
+                    pid: pidu,
                     name,
                     exe_path: exe,
                     private_bytes: pb,
                     tier: Tier::Gray,
                     reason: "",
+                    cpu: p.cpu_usage(),
+                    idle_for_secs: idle_for,
+                    has_window: windowed.contains(&pidu),
                 };
                 let (tier, reason) = classify(&pi, &self.overrides);
                 procs.push(ProcInfo { tier, reason, ..pi });
             }
         }
+        // remember foreground ownership for next tick; prune dead pids
+        if fgpid != 0 {
+            self.fg_last.insert(fgpid, now);
+        }
+        let live: std::collections::HashSet<u32> =
+            self.psys.processes().keys().map(|k| k.as_u32()).collect();
+        self.fg_last.retain(|k, _| live.contains(k));
+
         // Sacred first, then the rest — each group biggest-memory-first (Mike 12-13).
         procs.sort_by(|a, b| {
             let rank = |t: &Tier| match t {
@@ -100,7 +135,19 @@ impl AppState {
             };
             rank(&a.tier).cmp(&rank(&b.tier)).then(b.private_bytes.cmp(&a.private_bytes))
         });
-        log_decisions(&procs, "auto-refresh");
+
+        // log-on-change only (was every tick: ~1 MB/min of identical noise)
+        // signature = unique name+tier pairs, sorted: chrome spawning its 500th
+        // renderer churn shouldn't trigger a dump, a classification change must.
+        let mut uniq: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for p in &procs {
+            uniq.insert(format!("{}:{}", p.name, p.reason));
+        }
+        let sig: String = uniq.into_iter().collect::<Vec<_>>().join(";");
+        if sig != self.last_sig {
+            log_decisions(&procs, "tier-change");
+            self.last_sig = sig;
+        }
         self.procs = procs;
         self.last_refresh = std::time::Instant::now();
     }
@@ -114,6 +161,79 @@ impl AppState {
         } else {
             "Healthy — plenty of headroom"
         }
+    }
+}
+
+/// pid owning the current foreground window (0 = none/desktop)
+fn foreground_pid() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hw = GetForegroundWindow();
+        if hw.is_invalid() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hw, Some(&mut pid));
+        pid
+    }
+}
+
+/// all pids that own at least one VISIBLE, TITLED, non-cloaked top-level window.
+/// (the "could a human Alt+F4 this?" test — headless workers stay Gray)
+fn windowed_pids() -> std::collections::HashSet<u32> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    let mut set = std::collections::HashSet::new();
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let set = &mut *(l.0 as *mut std::collections::HashSet<u32>);
+        if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 {
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                h,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked == 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != 0 {
+                    set.insert(pid);
+                }
+            }
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut set as *mut _ as isize));
+    }
+    set
+}
+
+/// Private bytes = memory that actually returns to the OS when the process exits.
+/// blueprint metric of record; falls back to None on access-denied (caller uses sysinfo).
+fn private_bytes(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // EX variant: the API only fills PrivateUsage when cb advertises the EX layout
+        let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+        let ok = GetProcessMemoryInfo(
+            h,
+            // GetProcessMemoryInfo takes the EX struct via the base type in windows-rs
+            &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| c.PrivateUsage as u64)
     }
 }
 
@@ -593,7 +713,7 @@ impl eframe::App for AppState {
                                     members.len(),
                                     tot
                                 ))
-                                .default_open(g == "Not sacred");
+                                .default_open(g == "Not sacred" || g == "Killable idle");
                                 hdr.show(ui, |ui| rows(ui, &members));
                             }
                         });

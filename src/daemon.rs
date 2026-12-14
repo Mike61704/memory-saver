@@ -19,6 +19,11 @@ pub struct ProcInfo {
     pub private_bytes: u64,
     pub tier: Tier,
     pub reason: &'static str,
+    // idle-detector inputs (M2 close-out, 12-13): per-process CPU percent,
+    // seconds since last seen as foreground owner, owns a visible titled window.
+    pub cpu: f32,
+    pub idle_for_secs: u64,
+    pub has_window: bool,
 }
 
 // Windows-protected system processes: not closable in practice (instant respawn)
@@ -110,6 +115,9 @@ impl Overrides {
     }
 }
 
+pub const IDLE_SECS: u64 = 600; // 10 minutes unfocused
+pub const IDLE_CPU: f32 = 0.5; // percent of one core; above this it's "doing something"
+
 pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
     let lower_name = p.name.to_lowercase();
     // user clicks always win (M5 "sacred this" landed early, Mike 12-13)
@@ -151,6 +159,12 @@ pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
             return (Tier::Sacred, "name matches sacred pattern");
         }
     }
-    // M2 first cut: everything else is gray until idle heuristics land.
-    (Tier::Gray, "not yet idle-classified")
+    // M2 idle heuristic (blueprint rules locked 12-12): a WINDOWED app nobody has
+    // focused in 10 minutes and that is CPU-quiet is a Free-up candidate.
+    // Headless workers (cloudflared, tunnels, launchers) intentionally stay Gray —
+    // low CPU alone does not make a background worker safe to close.
+    if p.has_window && p.idle_for_secs >= IDLE_SECS && p.cpu < IDLE_CPU {
+        return (Tier::KillableIdle, "window idle >= 10 min, CPU quiet");
+    }
+    (Tier::Gray, "background / recently used")
 }
