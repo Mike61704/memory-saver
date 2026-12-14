@@ -69,7 +69,7 @@ const WIN_SERVICES: &[&str] = &[
 // to nothing useful). Any future VMware helper is protected automatically.
 const SACRED_NAMES: &[&str] = &[
     "strata", "llama", "comfyui", "python", "hermes", "vnc-vm", "cua-driver", "vmmem", "vmwp",
-    "mksandbox",
+    "mksandbox", "cloudflared",
 ];
 const SACRED_PATH_PREFIXES: &[&str] = &[
     r"C:\AI\lane27b",
