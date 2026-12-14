@@ -93,4 +93,6 @@ In daily production use right now. Next up: a run-at-startup opt-in and a tray i
 
 ## License
 
-All rights reserved for now — reach out if you want it elsewhere.
+MIT — do whatever you want with it. Feedback and pull requests welcome; issues open on GitHub.
+
+*Made by a person, on a machine that was getting slow.*

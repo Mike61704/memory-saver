@@ -81,7 +81,7 @@ Seeded from Mike's actual fleet, matched by process name AND parent-chain:
 | Tier | Matches | Why |
 |---|---|---|
 | Sacred | `strata*`, `llama*`, anything under the lane dirs (`C:\AI\lane27b`, `C:\AI\llama2070`), ComfyUI/`python.exe` whose command line contains a GPU-serving flag | model lanes; a restart costs minutes + VRAM churn |
-| Sacred | VM worker processes (`vnc-vm\*`, `vm_drive.py` parents, hypervisor guests) | RBFCU work VM handshake must not be broken |
+| Sacred | VM worker processes (`vnc-vm\*`, `vm_drive.py` parents, hypervisor guests) | work-VM remote sessions (per-company policy: no AI in guest) must not be broken |
 | Sacred | Hermes gateway/voice stack (`main.py gateway`, voice engines on 8400/8411/8413/8414), `Hermes.exe` desktop | the app running the show |
 | Sacred | audio/mic chain (voice node, Scarlett stack) | live-voice input dies silently otherwise |
 | System floor | every process owned by SERVICES / Session 0 / protected system PIDs (csrss, wininit, smss, services, svchost-under-system) | never a target, period |
