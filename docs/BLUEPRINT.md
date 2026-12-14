@@ -1,6 +1,6 @@
 # Memory Saver — Blueprint
 
-Status: v1 — UI direction LOCKED by Mike to docs/mockups/ (states.png + mockups.html). No code yet.
+Status: **v0.4 IN PRODUCTION** (12-13). Card + borderless preview + AGGRESSIVE + EMERGENCY lever shipped and used daily on a 128 GB box; real measured pull: 37 procs / 3.1 GB in one click. History below is the design record.
 
 ## What it is
 
@@ -155,6 +155,7 @@ Auto-freer (scheduled/idle-triggered) is explicitly **out of scope** until M5 ha
 
 - M2 + M3 shipped in one pass: the preview viewport IS the report (group headers carry "N procs · X GB").
 - M4 shipped: WM_CLOSE the idle tier, 0.5 GB floor with second-click force, FREEUP lines in decisions.log, eased bar drop.
+- **v0.4**: preview went borderless (custom title, ✕, drag, re-pin beside card, 1 fps self-tick) with larger text, and the **EMERGENCY lever** — two-click arm/fire closing ALL non-Sacred incl. headless (WM_CLOSE windowed / TerminateProcess headless), 5 s auto-disarm. This supersedes the "headless stays untouched" drop for the emergency path only; normal Free up keeps the no-window rule.
 - **AGGRESSIVE mode** (preview checkbox, persisted): also close *windowed* Gray apps unfocused past the idle line, busy or not. This is the only cleaning tier we ship — measured ceiling ~2-3 GB safe on this box.
 - **Dropped for safety** (Mike 12-13): headless service stopping (ASUS/Logi/Adobe ~1.9 GB — needs SCM-stop semantics, no window to close) and "pause the AI lane" one-click. Both stay ideas; the lane number may still appear report-only in M5 polish, nothing more.
 - Idle CPU test uses an EMA-smoothed percent — instant cpu flickers on periodic browser/agent work; blue must mean SUSTAINED quiet.
