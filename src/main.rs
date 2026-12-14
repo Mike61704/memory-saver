@@ -967,6 +967,7 @@ impl eframe::App for AppState {
                     // native DWM corner rounding applied once from fix_pv_hwnd()
                     .with_decorations(false)
                     .with_resizable(false)
+                    .with_icon(app_icon())
                     .with_position({
                         let r = ctx.input(|i| i.viewport().inner_rect);
                         match r {
@@ -1356,17 +1357,121 @@ fn fix_hwnd(hwnd: isize) {
             &mode as *const _ as *const core::ffi::c_void,
             std::mem::size_of_val(&mode) as u32,
         );
+        set_win_icons(h);
     }
 }
 
+/// Alt-tab/taskbar/preview icon from the exact-size raw-RGBA assets (same
+/// geometry as assets/icon.ico), built into HICONs via CreateIconIndirect
+/// (32bpp DIB + 1bpp AND mask). eframe's own setter only ever covers the MAIN
+/// window and only once GetActiveWindow() points at it, so we set every window
+/// ourselves here; whoever writes last wins, and both writers write the gauge.
+/// Runs once per window from fix_hwnd(); WM_SETICON returns the previous HICON,
+/// which we DestroyIcon, so re-entry stays leak-free.
+fn set_win_icons(h: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::{BOOL, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, DestroyIcon, GetSystemMetrics, SendMessageW, HICON, ICONINFO,
+        ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    };
+    const BIN16: &[u8] = include_bytes!("../assets/icon-16-rgba.bin");
+    const BIN24: &[u8] = include_bytes!("../assets/icon-24-rgba.bin");
+    const BIN32: &[u8] = include_bytes!("../assets/icon-32-rgba.bin");
+    const BIN48: &[u8] = include_bytes!("../assets/icon-48-rgba.bin");
+    const BIN64: &[u8] = include_bytes!("../assets/icon-64-rgba.bin");
+
+    // RGBA8 top-down -> HICON via 32bpp BGRA bottom-up DIB + 1bpp AND mask from alpha
+    fn hicon_from_rgba(rgba: &[u8], w: usize) -> Option<HICON> {
+        let mut bgra = vec![0u8; w * w * 4];
+        for y in 0..w {
+            let sy = w - 1 - y; // bottom-up
+            for x in 0..w {
+                let si = (sy * w + x) * 4;
+                let di = (y * w + x) * 4;
+                bgra[di] = rgba[si + 2];
+                bgra[di + 1] = rgba[si + 1];
+                bgra[di + 2] = rgba[si];
+                bgra[di + 3] = rgba[si + 3];
+            }
+        }
+        let mrow = (w + 31) / 32 * 4;
+        let mut mask = vec![0u8; mrow * w]; // bit set = transparent pixel
+        for y in 0..w {
+            let sy = w - 1 - y;
+            for x in 0..w {
+                if rgba[(sy * w + x) * 4 + 3] < 128 {
+                    mask[y * mrow + x / 8] |= 1 << (7 - x % 8);
+                }
+            }
+        }
+        unsafe {
+            let color = CreateBitmap(w as i32, w as i32, 1, 32, Some(bgra.as_ptr() as *const _));
+            let and = CreateBitmap(w as i32, w as i32, 1, 1, Some(mask.as_ptr() as *const _));
+            if color.is_invalid() || and.is_invalid() {
+                if !color.is_invalid() { let _ = DeleteObject(color); }
+                if !and.is_invalid() { let _ = DeleteObject(and); }
+                return None;
+            }
+            let ii = ICONINFO {
+                fIcon: BOOL(1),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: HBITMAP(and.0),
+                hbmColor: HBITMAP(color.0),
+            };
+            let ic = CreateIconIndirect(&ii);
+            let _ = DeleteObject(color);
+            let _ = DeleteObject(and);
+            ic.ok()
+        }
+    }
+    // pick the asset closest to each system icon metric (no blurry rescaling)
+    unsafe {
+        let pick = |want: i32, base: usize| -> (&'static [u8], usize) {
+            let sizes = [(16usize, BIN16), (24, BIN24), (32, BIN32), (48, BIN48), (64, BIN64)];
+            let want = (want.max(1) as usize).clamp(base, 64);
+            let mut best = (BIN64, 64usize);
+            for (s, bin) in sizes {
+                if s >= want {
+                    best = (bin, s);
+                    break;
+                }
+            }
+            best
+        };
+        const ICON_SMALL2: usize = 2; // system-cached copy alt-tab consults
+        let sm = GetSystemMetrics(SM_CXSMICON);
+        let (bin, w) = pick(sm, 16);
+        if let Some(ic) = hicon_from_rgba(bin, w) {
+            for slot in [ICON_SMALL as usize, ICON_SMALL2] {
+                let prev = SendMessageW(h, WM_SETICON, WPARAM(slot), LPARAM(ic.0 as isize));
+                if prev.0 != 0 {
+                    let _ = DestroyIcon(HICON(prev.0 as *mut core::ffi::c_void));
+                }
+            }
+            std::mem::forget(ic); // the window owns it now
+        }
+        let bg = GetSystemMetrics(SM_CXICON);
+        let (bin, w) = pick(bg, 32);
+        if let Some(ic) = hicon_from_rgba(bin, w) {
+            SendMessageW(h, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(ic.0 as isize));
+            std::mem::forget(ic);
+        }
+    }
+}
 /// Find this process's top-level window whose title is exactly "Memory Saver".
 unsafe fn find_own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId};
     let pid = std::process::id();
     let mut found: Option<HWND> = None;
     unsafe extern "system" fn cb(h: HWND, lparam: LPARAM) -> BOOL {
-        let (pid, out) = &mut *(lparam.0 as *mut (u32, Option<HWND>));
+        // field 1 is a RAW pointer to the caller's Option<HWND>. It used to be typed
+        // (u32, Option<HWND>) while the caller passed (u32, &mut Option<HWND>) — the
+        // Some(h) write then clobbered the reference slot instead of the target, so
+        // this function returned None FOREVER (icon/DWM-rounding never applied).
+        let (pid, out) = &mut *(lparam.0 as *mut (u32, *mut Option<HWND>));
         let mut wpid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut wpid));
         if wpid != *pid {
@@ -1378,19 +1483,26 @@ unsafe fn find_own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
         }
         let mut buf = [0u16; 64];
         let n = GetWindowTextW(h, &mut buf);
-        // match ANY visible titled window of our pid: the main egui window is the only
-        // one at startup (the X button works, so the title was already off — don't
-        // depend on it)
-        let _title = String::from_utf16_lossy(&buf[..n as usize]);
-        if IsWindowVisible(h).as_bool() {
-            *out = Some(h);
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        // Match our UI windows BY TITLE, not by IsWindowVisible: while the workstation
+        // is locked, DWM cloaks every window and IsWindowVisible reports false to the
+        // owning process too — gating on visibility meant fix_hwnd never ran until the
+        // session unlocked (icon included). Title match is unambiguous here: it skips
+        // the invisible GL/IME plumbing windows (__wglDummyWindowFodder, NVOGLDC
+        // invisible, MSCTFIME UI, Default IME — all titled, all never ours).
+        if title == "Memory Saver" || title == "Preview \u{2014} process tiers" {
+            **out = Some(h);
             return false.into();
         }
         true.into()
     }
-    let pair = (pid, &mut found);
+    let pair = (pid, std::ptr::addr_of_mut!(found));
     let lp = LPARAM(&pair as *const _ as isize);
-    EnumWindows(Some(cb), lp).ok()?;
+    // NB: EnumWindows returns FALSE when our callback stopped it early — windows-rs
+    // maps that to Err(()). Using `.ok()?` here turned every SUCCESS into None.
+    // (This is why the icon/rounding branch never fired for the longest time:
+    // found-window => Err => bail.) Ignore the return; `found` is the answer.
+    let _ = EnumWindows(Some(cb), lp);
     found
 }
 
@@ -1401,6 +1513,13 @@ fn bytemuck_cast(v: &[f32]) -> &[u8] {
     }
 }
 
+/// App icon — the gauge logo. Raw 64x64 RGBA8 (generated by the asset factory that
+/// also writes assets/icon.ico); the EXE's *file* icon is embedded separately by build.rs.
+fn app_icon() -> egui::IconData {
+    static RGBA: &[u8] = include_bytes!("../assets/icon-64-rgba.bin");
+    egui::IconData { rgba: RGBA.to_vec(), width: 64, height: 64 }
+}
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1409,6 +1528,9 @@ fn main() -> eframe::Result {
             .with_decorations(false) // borderless: the rounded card IS the window
             .with_transparent(true)  // ask glutin for an RGBA (alpha-plane) GL config
             .with_always_on_top()    // keep our own window on top so screen scrapes see it
+            .with_icon(app_icon())   // eframe's one-shot setter uses this once the window
+                                     // is active; set_win_icons() covers us before that
+                                     // and for windows eframe never touches (preview)
             .with_title("Memory Saver"),
         // ask for sRGB-free default config; alpha comes from the surface, not the config
         ..Default::default()
