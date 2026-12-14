@@ -1,4 +1,7 @@
+<p align="left"><img src="docs/logo.png" alt="Memory Saver logo" width="72" height="72" align="left" hspace="12"/>
+
 # Memory Saver
+</p>
 
 <p align="center">
   <img src="docs/screens/hero.png" width="840" alt="Memory Saver card and process-tier preview"/>
