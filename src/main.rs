@@ -1141,7 +1141,14 @@ impl eframe::App for AppState {
                             let group_of = |p: &ProcInfo| -> &'static str {
                                 match p.tier {
                                     Tier::Sacred => match p.reason {
-                                        "windows system process" => "System",
+                                        // OS-owned protected processes: exact list,
+                                        // known services, and binaries living under
+                                        // C:\Windows all belong under System — NOT in
+                                        // the AI catch-all (that misfiled MsMpEng,
+                                        // NisSrv, PhoneExperienceHost).
+                                        "windows system process"
+                                        | "windows service"
+                                        | "windows OS binary" => "System",
                                         "pinned sacred by user" => "Pinned by you",
                                         _ => "AI",
                                     },
@@ -1212,6 +1219,15 @@ impl eframe::App for AppState {
                                     ))
                                     .size(15.5),
                                 )
+                                // NB: id_source is REQUIRED for sane expand state.
+                                // Without it the header's egui Id is hashed from its
+                                // label text — which embeds live proc counts and GB —
+                                // so every refresh minted a new Id and the section
+                                // snapped back to default_open (auto-collapse). With a
+                                // stable Id, AI/System start collapsed on launch (the
+                                // open state lives in egui memory, which resets with
+                                // the process) and stay open once the user expands them.
+                                .id_source(g)
                                 .default_open(g == "Not sacred" || g == "Killable idle");
                                 hdr.show(ui, |ui| rows(ui, &members));
                             }
