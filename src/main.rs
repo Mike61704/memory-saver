@@ -745,7 +745,7 @@ impl eframe::App for AppState {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("\u{2212}").size(15.0).color(egui::Color32::from_rgb(0x9a, 0x9f, 0xa9)),
+                                    egui::RichText::new("\u{2212}").size(13.0).color(egui::Color32::from_rgb(0x9a, 0x9f, 0xa9)),
                                 )
                                 .fill(egui::Color32::TRANSPARENT)
                                 .corner_radius(6.0)
@@ -921,9 +921,9 @@ impl eframe::App for AppState {
                     egui::RichText::new(
                         if self.freeup_flash.map_or(true, |t| t.elapsed().as_secs_f32() > 4.0) {
                             if self.aggr.load(std::sync::atomic::Ordering::Relaxed) {
-                                "M4 · AGGRESSIVE — idle windowed apps too · click a tier to pin"
+                                "M4 · AGGRESSIVE — idle windowed apps too · click a tier to pin/unpin"
                             } else {
-                                "M4 · Free up closes idle apps · click a tier to pin"
+                                "M4 · Free up closes idle apps · click a tier to pin/unpin"
                             }
                         } else {
                             self.free_msg.as_deref().unwrap_or("M4 · Free up closes idle apps")
