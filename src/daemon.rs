@@ -115,7 +115,16 @@ impl Overrides {
     }
 }
 
-pub const IDLE_SECS: u64 = 600; // 10 minutes unfocused
+/// 10 minutes unfocused; MS_IDLE_SECS env lets us test without waiting all day
+pub fn idle_secs() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MS_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(600)
+    })
+}
 pub const IDLE_CPU: f32 = 0.5; // percent of one core; above this it's "doing something"
 
 pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
@@ -163,8 +172,8 @@ pub fn classify(p: &ProcInfo, ov: &Overrides) -> (Tier, &'static str) {
     // focused in 10 minutes and that is CPU-quiet is a Free-up candidate.
     // Headless workers (cloudflared, tunnels, launchers) intentionally stay Gray —
     // low CPU alone does not make a background worker safe to close.
-    if p.has_window && p.idle_for_secs >= IDLE_SECS && p.cpu < IDLE_CPU {
-        return (Tier::KillableIdle, "window idle >= 10 min, CPU quiet");
+    if p.has_window && p.idle_for_secs >= idle_secs() && p.cpu < IDLE_CPU {
+        return (Tier::KillableIdle, "window idle >= 10 min, CPU sustained quiet");
     }
     (Tier::Gray, "background / recently used")
 }

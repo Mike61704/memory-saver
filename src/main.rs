@@ -20,12 +20,19 @@ struct AppState {
     hover_timer: std::time::Instant,
     show_preview: bool,
     freeup_flash: Option<std::time::Instant>,
+    free_msg: Option<String>,
+    force_until: Option<std::time::Instant>,
+    free_taps: Option<std::time::Instant>,
     procs: Vec<ProcInfo>,
     overrides: daemon::Overrides,
     toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     // idle detector state (M2 close-out 12-13)
     psys: System,
     fg_last: std::collections::HashMap<u32, std::time::Instant>,
+    // smoothed cpu (ema, percent) per pid: instant cpu flickers over the idle
+    // floor when apps do periodic background work (chrome fetch, updaters) —
+    // blue must require SUSTAINED quiet (M4 click-test 12-13).
+    cpu_ema: std::collections::HashMap<u32, f32>,
     boot: std::time::Instant,
     last_sig: String,
     used_gb: f64,
@@ -44,6 +51,9 @@ impl AppState {
             btn_t: 0.0,
             show_preview: false,
             freeup_flash: None,
+            free_msg: None,
+            force_until: None,
+            free_taps: None,
             procs: Vec::new(),
             overrides: daemon::Overrides::load(),
             toggles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -52,6 +62,7 @@ impl AppState {
                     .with_processes(sysinfo::ProcessRefreshKind::nothing().with_memory().with_cpu()),
             ),
             fg_last: std::collections::HashMap::new(),
+            cpu_ema: std::collections::HashMap::new(),
             boot: std::time::Instant::now(),
             last_sig: String::new(),
             hover_timer: std::time::Instant::now(),
@@ -65,6 +76,72 @@ impl AppState {
         app.sample();
         app.shown_frac = (app.used_gb / app.total_gb) as f32;
         app
+    }
+
+    /// M4 action: WM_CLOSE every Killable-idle app. The 0.5 GB floor is the
+    /// blueprint's min-reclaim line (12-12); a second click inside 5 s overrides it.
+    fn free_up(&mut self) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        const MIN_RECLAIM_GB: f64 = 0.5;
+        // floor->force confirmation lives on the CARD: a freshly-opened preview
+        // window steals foreground and eats the confirming second click
+        // (M4 click-test 12-13) — so preview opens only when closings fire.
+        let now = std::time::Instant::now();
+        let now = std::time::Instant::now();
+        if self.free_taps.map_or(true, |t| now.duration_since(t).as_secs_f64() > 5.0) {
+            self.free_taps = Some(now); // first tap of a possible confirm sequence
+        }
+        let blue: Vec<(u32, String, u64)> = self
+            .procs
+            .iter()
+            .filter(|p| p.tier == Tier::KillableIdle)
+            .map(|p| (p.pid, p.name.clone(), p.private_bytes))
+            .collect();
+        let tot_gb: f64 = blue.iter().map(|b| b.2 as f64 / GB).sum();
+        if blue.is_empty() {
+            self.free_msg = Some("Nothing idle to free".to_string());
+            self.freeup_flash = Some(now);
+            self.force_until = None;
+            return;
+        }
+        if tot_gb < MIN_RECLAIM_GB && self.force_until.map_or(true, |t| now > t) {
+            self.force_until = Some(now + std::time::Duration::from_secs(5));
+            self.free_taps = Some(now);
+            self.free_msg = Some(format!(
+                "Only {:.1} GB idle — click again to free anyway",
+                tot_gb
+            ));
+            self.freeup_flash = Some(now);
+            return;
+        }
+        self.force_until = None;
+        self.free_taps = None;
+        self.show_preview = true;
+        let wins = windowed_pids();
+        let mut closed = 0usize;
+        for (pid, name, bytes) in &blue {
+            let mut posted = false;
+            if let Some(list) = wins.get(pid) {
+                for &hwnd in list {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd as *mut core::ffi::c_void),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    posted = true;
+                }
+            }
+            log_free_line(name, *pid, *bytes, posted);
+            if posted {
+                closed += 1;
+            }
+        }
+        self.free_msg = Some(format!("Freeing {} idle apps · {:.1} GB", closed, tot_gb));
+        self.freeup_flash = Some(now);
     }
 
     fn sample(&mut self) {
@@ -98,6 +175,11 @@ impl AppState {
                     .get(&pidu)
                     .map(|t| now.duration_since(*t).as_secs())
                     .unwrap_or_else(|| now.duration_since(self.boot).as_secs());
+                let raw_cpu = p.cpu_usage();
+                let prev_cpu = self.cpu_ema.get(&pidu).copied().unwrap_or(raw_cpu);
+                // ~5-tick half-life; burst-aware, gap-proof
+                let ema = prev_cpu * 0.65 + raw_cpu * 0.35;
+                self.cpu_ema.insert(pidu, ema);
                 let exe = p.exe().map(|s| s.to_string_lossy().into_owned());
                 let name = p.name().to_string_lossy().into_owned();
                 // blueprint metric of record: PRIVATE bytes (GetProcessMemoryInfo);
@@ -110,9 +192,9 @@ impl AppState {
                     private_bytes: pb,
                     tier: Tier::Gray,
                     reason: "",
-                    cpu: p.cpu_usage(),
+                    cpu: ema,
                     idle_for_secs: idle_for,
-                    has_window: windowed.contains(&pidu),
+                    has_window: windowed.contains_key(&pidu),
                 };
                 let (tier, reason) = classify(&pi, &self.overrides);
                 procs.push(ProcInfo { tier, reason, ..pi });
@@ -125,6 +207,7 @@ impl AppState {
         let live: std::collections::HashSet<u32> =
             self.psys.processes().keys().map(|k| k.as_u32()).collect();
         self.fg_last.retain(|k, _| live.contains(k));
+        self.cpu_ema.retain(|k, _| live.contains(k));
 
         // Sacred first, then the rest — each group biggest-memory-first (Mike 12-13).
         procs.sort_by(|a, b| {
@@ -164,6 +247,33 @@ impl AppState {
     }
 }
 
+/// M4: every close attempt is logged (blueprint: log every decision).
+fn log_free_line(name: &str, pid: u32, bytes: u64, posted: bool) {
+    use std::io::Write;
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    let dir = std::path::PathBuf::from(base).join("memory-saver");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("decisions.log"))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(
+            f,
+            "FREEUP\t{}\t{}\t{}\t{}\t{}",
+            now,
+            name,
+            pid,
+            bytes,
+            if posted { "wm_close_posted" } else { "no_window_skipped" }
+        );
+    }
+}
+
 /// pid owning the current foreground window (0 = none/desktop)
 fn foreground_pid() -> u32 {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -180,15 +290,15 @@ fn foreground_pid() -> u32 {
 
 /// all pids that own at least one VISIBLE, TITLED, non-cloaked top-level window.
 /// (the "could a human Alt+F4 this?" test — headless workers stay Gray)
-fn windowed_pids() -> std::collections::HashSet<u32> {
+fn windowed_pids() -> std::collections::HashMap<u32, Vec<usize>> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
     };
-    let mut set = std::collections::HashSet::new();
+    let mut set: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
-        let set = &mut *(l.0 as *mut std::collections::HashSet<u32>);
+        let set = &mut *(l.0 as *mut std::collections::HashMap<u32, Vec<usize>>);
         if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 {
             let mut cloaked: u32 = 0;
             let _ = DwmGetWindowAttribute(
@@ -201,7 +311,7 @@ fn windowed_pids() -> std::collections::HashSet<u32> {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 if pid != 0 {
-                    set.insert(pid);
+                    set.entry(pid).or_default().push(h.0 as usize);
                 }
             }
         }
@@ -552,9 +662,10 @@ impl eframe::App for AppState {
                 let btn_h = 44.0;
                 let (btn_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), btn_h), egui::Sense::click());
                 if resp.clicked() {
-                    // Free up opens the tier preview (blueprint M2 flow: Free up ->
-                    // list -> confirm). Actual closing wires in after the idle detector.
-                    self.show_preview = !self.show_preview;
+                    // M4 (wired 12-13): Free up gracefully closes the Killable-idle
+                    // tier via WM_CLOSE only — never TerminateProcess. Sacred/Gray
+                    // are untouchable by this button. Preview opens to show results.
+                    self.free_up();
                     ctx.request_repaint();
                 }
                 // Hover state is tweened (t ~ 12 fps steps over ~150 ms) so the effect
@@ -606,7 +717,13 @@ impl eframe::App for AppState {
 
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("M2 preview · Free up opens the tier list")
+                    egui::RichText::new(
+                        if self.freeup_flash.map_or(true, |t| t.elapsed().as_secs_f32() > 4.0) {
+                            "M4 · Free up closes idle apps · click a tier to pin"
+                        } else {
+                            self.free_msg.as_deref().unwrap_or("M4 · Free up closes idle apps")
+                        },
+                    )
                         .small()
                         .color(egui::Color32::from_rgb(0x5c, 0x61, 0x6a)),
                 );
