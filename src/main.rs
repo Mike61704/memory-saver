@@ -29,6 +29,15 @@ struct AppState {
     // M4 results feedback (Mike 12-13): every click explains itself on the card
     // AND persists as a "last run" line in the preview.
     free_note: std::sync::Arc<std::sync::Mutex<String>>,
+    // preview window IPC (borderless rewrite 12-13): its own ✕, EMERGENCY arm/fire
+    pv_close: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // pin-to-card fires once per open, not every repaint (per-second re-pin
+    // was teleporting the window back mid-drag, 12-13)
+    pv_pin: bool,
+    pv_rounded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    emg_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    emg_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    emg_state: std::sync::Arc<std::sync::Mutex<(usize, u64, Option<std::time::Instant>)>>,
     procs: Vec<ProcInfo>,
     overrides: daemon::Overrides,
     toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -62,6 +71,12 @@ impl AppState {
             free_taps: None,
             aggr: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(load_aggressive())),
             free_note: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            pv_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pv_pin: false,
+            pv_rounded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            emg_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            emg_armed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            emg_state: std::sync::Arc::new(std::sync::Mutex::new((0, 0, None))),
             procs: Vec::new(),
             overrides: daemon::Overrides::load(),
             toggles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -183,6 +198,60 @@ impl AppState {
             ),
             now,
         );
+    }
+
+    /// EMERGENCY tier (Mike 12-13): last-resort sweep of every non-Sacred process.
+    /// Windowed apps still get graceful WM_CLOSE; headless ones (no window to ask)
+    /// are terminated outright — that is what "emergency" means here.
+    fn free_emergency(&mut self) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        log_click_line();
+        let now = std::time::Instant::now();
+        let wins = windowed_pids();
+        let cands: Vec<(String, u32, u64)> = self
+            .procs
+            .iter()
+            .filter(|p| p.tier != Tier::Sacred)
+            .map(|p| (p.name.clone(), p.pid, p.private_bytes))
+            .collect();
+        let mut closed = 0usize;
+        let mut terminated = 0usize;
+        let mut tot = 0u64;
+        for (name, pid, bytes) in &cands {
+            if let Some(list) = wins.get(pid) {
+                let mut posted = false;
+                for &hwnd in list {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd as *mut core::ffi::c_void),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    posted = true;
+                }
+                log_free_line2(name, *pid, *bytes, if posted { "emergency_wm_close" } else { "no_window_skipped" });
+                if posted {
+                    closed += 1;
+                    tot += *bytes;
+                }
+            } else if terminate_pid(*pid) {
+                log_free_line2(name, *pid, *bytes, "emergency_terminated");
+                terminated += 1;
+                tot += *bytes;
+            } else {
+                log_free_line2(name, *pid, *bytes, "no_action_access_denied");
+            }
+        }
+        let msg = format!(
+            "EMERGENCY: {} closed, {} terminated - {:.1} GB",
+            closed,
+            terminated,
+            tot as f64 / GB
+        );
+        self.set_free_msg(msg, now);
     }
 
     /// one funnel for all Free-up feedback: card flash + preview "last run" line
@@ -329,6 +398,15 @@ fn save_aggressive(v: bool) {
 
 /// M4: every close attempt is logged (blueprint: log every decision).
 fn log_free_line(name: &str, pid: u32, bytes: u64, posted: bool) {
+    log_free_line2(
+        name,
+        pid,
+        bytes,
+        if posted { "wm_close_posted" } else { "no_window_skipped" },
+    );
+}
+
+fn log_free_line2(name: &str, pid: u32, bytes: u64, result: &str) {
     use std::io::Write;
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     let dir = std::path::PathBuf::from(base).join("memory-saver");
@@ -349,7 +427,7 @@ fn log_free_line(name: &str, pid: u32, bytes: u64, posted: bool) {
             name,
             pid,
             bytes,
-            if posted { "wm_close_posted" } else { "no_window_skipped" }
+            result
         );
     }
 }
@@ -613,12 +691,14 @@ impl eframe::App for AppState {
                 let resp_rightclick = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
                 let scale = ctx.pixels_per_point();
                 if bg.is_pointer_button_down_on() {
-                    // egui pointer pos is window-logical; outer_rect is physical.
-                    // Work entirely in physical px: cursor_global_phys = inner_origin + hover*scale.
+                    // UNIT FACT (clicks.log forensics 12-13): inner_rect/outer_rect
+                    // AND hover are all LOGICAL on this stack; the old *scale math
+                    // made the card run at 2x the cursor. Pure logical now.
+                    let _ = scale;
                     let curs = ctx.input(|i| {
                         let hover = i.pointer.hover_pos()?;
-                        let inner = i.viewport().inner_rect?; // physical px origin of egui's (0,0)
-                        Some(egui::pos2(inner.min.x + hover.x * scale, inner.min.y + hover.y * scale))
+                        let inner = i.viewport().inner_rect?;
+                        Some(egui::pos2(inner.min.x + hover.x, inner.min.y + hover.y))
                     });
                     let outer = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
                     if let (Some(c), Some(o)) = (curs, outer) {
@@ -663,6 +743,28 @@ impl eframe::App for AppState {
                 // Right-click anywhere on the card toggles the M2 Preview list.
                 if resp_rightclick {
                     self.show_preview = !self.show_preview;
+                    if self.show_preview {
+                        self.pv_pin = true;
+                    }
+                }
+                // child viewports persist across close/open, keeping their old
+                // (possibly offscreen) position — so re-pin preview beside the card
+                // on every open. OuterPosition takes LOGICAL points; inner_rect is
+                // physical px on this stack (divide by scale or it lands at 2x).
+                if self.show_preview && self.pv_pin {
+                    self.pv_pin = false;
+                    // all coords on this stack are LOGICAL points (proven by
+                    // clicks.log forensics 12-13: root inner_rect=[147..527] while
+                    // GetWindowRect reports [294..1054] at pp=2)
+                    if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::from_hash_of("preview"),
+                            egui::ViewportCommand::OuterPosition(egui::emath::pos2(
+                                r.right() + 24.0,
+                                r.top(),
+                            )),
+                        );
+                    }
                 }
 
                 ui.add_space(14.0);
@@ -815,50 +917,161 @@ impl eframe::App for AppState {
 
         // M2 Preview: read-only tiered list, own OS window (egui 0.31 Window is
         // in-viewport only; deferred viewport gives a real second native window).
+        // borderless preview: native DWM rounded clip once its HWND exists
+        if self.show_preview && !self.pv_rounded.load(std::sync::atomic::Ordering::Relaxed) {
+            if round_pv_hwnd() {
+                self.pv_rounded.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        // preview housekeeping: run BEFORE rendering so emg labels are current
+        {
+            use std::sync::atomic::Ordering as O;
+            // emergency census = everything the Sacred wall does not protect
+            let cand: Vec<&ProcInfo> =
+                self.procs.iter().filter(|p| p.tier != Tier::Sacred).collect();
+            let cbytes: u64 = cand.iter().map(|p| p.private_bytes).sum();
+            let mut st = self.emg_state.lock().unwrap();
+            // disarm after 5 s of no second click
+            let disarmed = st.2.map_or(false, |t| t.elapsed().as_secs_f64() > 5.0);
+            if disarmed {
+                self.emg_armed.store(false, O::Relaxed);
+                st.2 = None;
+            }
+            st.0 = cand.len();
+            st.1 = cbytes;
+            drop(st);
+            if self.emg_request.swap(false, O::Relaxed) {
+                self.free_emergency();
+            }
+            if self.pv_close.swap(false, O::Relaxed) {
+                self.show_preview = false;
+                self.pv_rounded.store(false, O::Relaxed); // fresh hwnd next open
+            }
+        }
         if self.show_preview {
             let procs = self.procs.clone();
             let toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
                 self.toggles.clone();
             let aggr_arc = self.aggr.clone();
             let free_note = self.free_note.clone();
+            let pv_close = self.pv_close.clone();
+            let emg_request = self.emg_request.clone();
+            let emg_armed = self.emg_armed.clone();
+            let emg_state = self.emg_state.clone();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("preview"),
                 egui::ViewportBuilder::default()
-                    .with_inner_size([380.0, 560.0])
+                    .with_inner_size([420.0, 600.0])
                     .with_title("Preview — process tiers")
+                    // borderless like the card (Mike 12-13): own ✕ + grab-drag header,
+                    // native DWM corner rounding applied once from fix_pv_hwnd()
+                    .with_decorations(false)
+                    .with_resizable(false)
                     .with_position({
                         let r = ctx.input(|i| i.viewport().inner_rect);
                         match r {
-                            // card is always-on-top; place preview clear of its right edge
                             Some(r) => egui::emath::pos2(r.right() + 24.0, r.top()),
                             None => egui::emath::pos2(420.0, 60.0),
                         }
                     }),
                 move |ctx, _class| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        // ---- custom title bar: grab title to drag (card-proven
+                        // grab-offset pattern), ✕ closes via pv_close flag ----
+                        let mut close_hit = false;
+                        let title_resp = ui.horizontal(|ui| {
+                            let t = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Preview \u{2014} process tiers")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(0xae, 0xb4, 0xbf)),
+                                )
+                                .sense(egui::Sense::click_and_drag()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let x = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("\u{2715}")
+                                                    .size(15.0)
+                                                    .color(egui::Color32::from_rgb(
+                                                        0xc0, 0xc5, 0xcd,
+                                                    )),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .corner_radius(6.0),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if x.clicked() {
+                                        close_hit = true;
+                                    }
+                                },
+                            );
+                            t
+                        });
+                        if close_hit {
+                            pv_close.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // All coordinates on this eframe stack are LOGICAL points
+                        // (root inner_rect proved it 12-13) — drag math stays logical.
+                        if title_resp.inner.drag_started() {
+                            if let (Some(h), Some(o)) = (
+                                ctx.input(|ii| ii.pointer.interact_pos()),
+                                ctx.input(|ii| ii.viewport().outer_rect),
+                            ) {
+                                log_units(&format!(
+                                    "pv drag_started hover={:?} outer={:?} pp={}",
+                                    h,
+                                    o,
+                                    ctx.pixels_per_point()
+                                ));
+                            }
+                            // grab = GLOBAL cursor pos (outer.min + window-local hover,
+                            // borderless so inner==outer). Absolute-cursor pattern,
+                            // identical to the card's proven bg_drag code.
+                            if let (Some(h), Some(o)) = (
+                                ctx.input(|ii| ii.pointer.interact_pos()),
+                                ctx.input(|ii| ii.viewport().outer_rect),
+                            ) {
+                                // grab = cursor-to-origin OFFSET (what the card's
+                                // (c - o) means); sending (o.min + h) - grab keeps
+                                // the grab point under the cursor 1:1
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::new("pv_grab"), h));
+                            }
+                        }
+                        if title_resp.inner.dragged() {
+                            if let (Some(h), Some(o)) = (
+                                ctx.input(|ii| ii.pointer.interact_pos()),
+                                ctx.input(|ii| ii.viewport().outer_rect),
+                            ) {
+                                let grab: egui::Pos2 = ctx.data(|d| {
+                                    d.get_temp(egui::Id::new("pv_grab")).unwrap_or(o.min)
+                                });
+                                let cur = o.min + h.to_vec2();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                    egui::emath::pos2(cur.x - grab.x, cur.y - grab.y),
+                                ));
+                                ctx.request_repaint();
+                            }
+                        }
+                        ui.separator();
                         let mut aggr =
                             aggr_arc.load(std::sync::atomic::Ordering::Relaxed);
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut aggr, "AGGRESSIVE — also close idle windowed apps").changed() {
+                            if ui.checkbox(&mut aggr, egui::RichText::new("AGGRESSIVE — also close idle windowed apps").size(13.5)).changed() {
                                 aggr_arc.store(aggr, std::sync::atomic::Ordering::Relaxed);
                                 save_aggressive(aggr);
                             }
-                            ui.label(
-                                egui::RichText::new(if aggr {
-                                    "even busy ones you haven't touched in 10 min"
-                                } else {
-                                    "blue tier only"
-                                })
-                                .small()
-                                .color(egui::Color32::GRAY),
-                            );
                         });
                         // results feedback + honest scope readout (Mike 12-13)
                         let note = free_note.lock().unwrap().clone();
                         if !note.is_empty() {
                             ui.label(
                                 egui::RichText::new(format!("Last Free up: {}", note))
-                                    .small()
+                                    .size(13.5)
                                     .color(egui::Color32::from_rgb(0x9a, 0xd1, 0xa0)),
                             );
                         }
@@ -869,23 +1082,61 @@ impl eframe::App for AppState {
                         let bg_gb: f64 = bg.iter().map(|p| p.private_bytes as f64 / GB).sum();
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} headless procs · {:.1} GB - no window, off-limits by design",
+                                "{} headless procs \u{00b7} {:.1} GB \u{2014} no window, off-limits unless EMERGENCY",
                                 bg.len(),
                                 bg_gb
                             ))
-                            .small()
+                            .size(13.5)
                             .color(egui::Color32::GRAY),
                         );
+                        // ---- EMERGENCY button: two-click arm/fire (Mike 12-13:
+                        // "something in an emergency... try the 4 GB of headless too")
+                        let (n, byts, armed) = {
+                            let st = emg_state.lock().unwrap();
+                            (st.0, st.1, st.2)
+                        };
+                        let tot = byts as f64 / GB;
+                        let is_armed = armed.map_or(false, |t| t.elapsed().as_secs_f64() <= 5.0);
+                        let label = if is_armed {
+                            format!("\u{26a0} CLICK AGAIN \u{2014} force-close ALL {} non-sacred (\u{2248} {:.1} GB)", n, tot)
+                        } else {
+                            format!("EMERGENCY \u{2014} close ALL non-sacred ({} procs \u{00b7} {:.1} GB)", n, tot)
+                        };
+                        let ebtn = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(if is_armed {
+                                    egui::Color32::from_rgb(0xdc, 0x26, 0x26)
+                                } else {
+                                    egui::Color32::from_rgb(0x99, 0x1b, 0x1b)
+                                })
+                                .corner_radius(8.0)
+                                .min_size(egui::vec2(ui.available_width(), 34.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Sacred is never touched. Windowed apps get a graceful WM_CLOSE; headless apps are terminated. Nothing else comes back until restart.");
+                        if ebtn.clicked() {
+                            use std::sync::atomic::Ordering as O2;
+                            if emg_armed.swap(false, O2::Relaxed) || is_armed {
+                                emg_request.store(true, O2::Relaxed);
+                            } else {
+                                emg_armed.store(true, O2::Relaxed);
+                                *emg_state.lock().unwrap() = (n, byts, Some(std::time::Instant::now()));
+                            }
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        }
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!("{} processes", procs.len()))
-                                .small()
+                                .size(13.0)
                                 .color(egui::Color32::GRAY),
                         );
                         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            // Group rows: the classifier's WHY becomes the group name
-                            // (Mike 12-13: collapsible Sacred lists, dynamically named).
-                            // User-pinned Sacred land under "Pinned by you" automatically.
                             let group_of = |p: &ProcInfo| -> &'static str {
                                 match p.tier {
                                     Tier::Sacred => match p.reason {
@@ -913,15 +1164,15 @@ impl eframe::App for AppState {
                                             .add(
                                                 egui::Button::new(
                                                     egui::RichText::new(format!("{:?}", p.tier))
+                                                        .size(14.5)
                                                         .color(col),
                                                 )
                                                 .fill(egui::Color32::TRANSPARENT)
-                                                .corner_radius(4.0)
-                                                .small(),
+                                                .corner_radius(4.0),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(format!(
-                                                "click to pin/unpin · {}",
+                                                "click to pin/unpin \u{00b7} {}",
                                                 p.reason
                                             ));
                                         if btn.clicked() {
@@ -935,11 +1186,11 @@ impl eframe::App for AppState {
                                         };
                                         let pinned = p.reason.contains("pinned");
                                         let txt = if pinned {
-                                            format!("{} · {} 📌", p.name, size)
+                                            format!("{} \u{00b7} {} \u{1f4cc}", p.name, size)
                                         } else {
-                                            format!("{} · {}", p.name, size)
+                                            format!("{} \u{00b7} {}", p.name, size)
                                         };
-                                        ui.label(txt);
+                                        ui.label(egui::RichText::new(txt).size(14.5));
                                     });
                                 }
                             };
@@ -951,16 +1202,23 @@ impl eframe::App for AppState {
                                 }
                                 let tot: f64 =
                                     members.iter().map(|p| p.private_bytes as f64 / GB).sum();
-                                let hdr = egui::CollapsingHeader::new(format!(
-                                    "{} · {} procs · {:.1} GB",
-                                    g,
-                                    members.len(),
-                                    tot
-                                ))
+                                let hdr = egui::CollapsingHeader::new(
+                                    egui::RichText::new(format!(
+                                        "{} \u{00b7} {} procs \u{00b7} {:.1} GB",
+                                        g,
+                                        members.len(),
+                                        tot
+                                    ))
+                                    .size(15.5),
+                                )
                                 .default_open(g == "Not sacred" || g == "Killable idle");
                                 hdr.show(ui, |ui| rows(ui, &members));
                             }
                         });
+                        // child viewports get NO repaints without OS input events —
+                        // without this self-tick the list froze and the EMERGENCY
+                        // auto-disarm never repainted (pixel-proven 12-13)
+                        ctx.request_repaint_after(std::time::Duration::from_millis(1000));
                     });
                 },
             );
@@ -1003,10 +1261,82 @@ impl eframe::App for AppState {
     }
 }
 
+/// append a debug line to clicks.log (unit-forensics 12-13)
+fn log_units(s: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(settings_path().with_file_name("clicks.log"))
+    {
+        let _ = writeln!(f, "{}", s);
+    }
+}
+
+fn terminate_pid(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    };
+    unsafe {
+        match OpenProcess(PROCESS_TERMINATE, false, pid) {
+            Ok(h) => {
+                let ok = TerminateProcess(h, 1).is_ok();
+                let _ = CloseHandle(h);
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 /// Win32 surgery on our own HWND: layered per-pixel alpha + DWM rounded corners.
 /// winit 0.30 accepts `transparent` but never applies it on Windows (no WS_EX_LAYERED,
 /// no SetLayeredWindowAttributes anywhere), so the GL surface's alpha is ignored and
 /// cleared-transparent pixels composite as black squares at the window corners.
+/// find our Preview viewport's HWND (pid + title starts 'Preview') and round it.
+fn round_pv_hwnd() -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+    let pid = std::process::id();
+    let mut found: Option<HWND> = None;
+    unsafe extern "system" fn cb(
+        h: HWND,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let (pid, out) = &mut *(lparam.0 as *mut (u32, Option<HWND>));
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut wpid));
+        if wpid != *pid || !IsWindowVisible(h).as_bool() {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(h);
+        if len < 7 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let n = GetWindowTextW(h, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        if title.starts_with("Preview") {
+            *out = Some(h);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let mut data: (u32, Option<windows::Win32::Foundation::HWND>) = (pid, None);
+        EnumWindows(Some(cb), LPARAM(&mut data as *mut _ as isize));
+        if let Some(h) = data.1 {
+            fix_hwnd(h.0 as isize);
+            found = Some(h);
+        }
+    }
+    found.is_some()
+}
+
 fn fix_hwnd(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
 
