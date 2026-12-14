@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod daemon;
+mod tray;
 use daemon::{classify, Overrides, ProcInfo, Tier};
 use eframe::egui;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
@@ -40,7 +41,7 @@ struct AppState {
     emg_state: std::sync::Arc<std::sync::Mutex<(usize, u64, Option<std::time::Instant>)>>,
     procs: Vec<ProcInfo>,
     overrides: daemon::Overrides,
-    toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    toggles: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     // idle detector state (M2 close-out 12-13)
     psys: System,
     fg_last: std::collections::HashMap<u32, std::time::Instant>,
@@ -738,6 +739,24 @@ impl eframe::App for AppState {
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
+                        // v0.4.3: "a button to the left of the close button that
+                        // would minimize the program to the tray" (Mike). In this
+                        // right_to_left row, adding it AFTER the ✕ places it left.
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("\u{2212}").size(15.0).color(egui::Color32::from_rgb(0x9a, 0x9f, 0xa9)),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(22.0, 18.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("minimize to system tray")
+                            .clicked()
+                        {
+                            tray::minimize(self.show_preview);
+                        }
                     });
                 });
                 // Right-click anywhere on the card toggles the M2 Preview list.
@@ -950,7 +969,7 @@ impl eframe::App for AppState {
         }
         if self.show_preview {
             let procs = self.procs.clone();
-            let toggles: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            let toggles: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> =
                 self.toggles.clone();
             let aggr_arc = self.aggr.clone();
             let free_note = self.free_note.clone();
@@ -1184,7 +1203,7 @@ impl eframe::App for AppState {
                                                 p.reason
                                             ));
                                         if btn.clicked() {
-                                            toggles.lock().unwrap().push(p.name.clone());
+                                            toggles.lock().unwrap().push((p.name.clone(), false));
                                         }
                                         let gb = p.private_bytes as f64 / GB;
                                         let size = if gb >= 0.05 {
@@ -1193,12 +1212,30 @@ impl eframe::App for AppState {
                                             format!("{:.0} MB", gb * 1024.0)
                                         };
                                         let pinned = p.reason.contains("pinned");
-                                        let txt = if pinned {
-                                            format!("{} \u{00b7} {} \u{1f4cc}", p.name, size)
-                                        } else {
-                                            format!("{} \u{00b7} {}", p.name, size)
-                                        };
-                                        ui.label(egui::RichText::new(txt).size(14.5));
+                                        ui.label(
+                                            egui::RichText::new(format!("{} \u{00b7} {}", p.name, size))
+                                                .size(14.5),
+                                        );
+                                        // v0.4.3 (Mike: "I cannot un-pin something"):
+                                        // the pin used to be paint-only label text.
+                                        // It is now a button: click = drop the pin
+                                        // override entirely; the row falls back to
+                                        // whatever its automatic category is.
+                                        if pinned {
+                                            let pin = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("\u{1f4cc}").size(13.0),
+                                                    )
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .corner_radius(4.0),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("un-pin — row returns to its automatic category");
+                                            if pin.clicked() {
+                                                toggles.lock().unwrap().push((p.name.clone(), true));
+                                            }
+                                        }
                                     });
                                 }
                             };
@@ -1241,14 +1278,17 @@ impl eframe::App for AppState {
             );
             // drain pending pin toggles from the preview window and persist
             {
-                let pending: Vec<String> = self.toggles.lock().unwrap().drain(..).collect();
+                let pending: Vec<(String, bool)> = self.toggles.lock().unwrap().drain(..).collect();
                 if !pending.is_empty() {
-                    for name in pending {
-                        let now_sacred = self
-                            .procs
-                            .iter()
-                            .any(|p| p.name.eq_ignore_ascii_case(&name) && p.tier == Tier::Sacred);
-                        self.overrides.toggle(&name, now_sacred);
+                    for (name, unpin) in pending {
+                        if unpin {
+                            self.overrides.remove(&name);
+                        } else {
+                            let now_sacred = self.procs.iter().any(|p| {
+                                p.name.eq_ignore_ascii_case(&name) && p.tier == Tier::Sacred
+                            });
+                            self.overrides.toggle(&name, now_sacred);
+                        }
                     }
                     self.overrides.save();
                     log_decisions(&self.procs, "after-pin-toggle");
@@ -1382,6 +1422,61 @@ fn fix_hwnd(hwnd: isize) {
 /// (32bpp DIB + 1bpp AND mask). eframe's own setter only ever covers the MAIN
 /// window and only once GetActiveWindow() points at it, so we set every window
 /// ourselves here; whoever writes last wins, and both writers write the gauge.
+// RGBA8 top-down -> HICON via 32bpp BGRA bottom-up DIB + 1bpp AND mask from alpha.
+// Module-level since v0.4.3 so tray.rs can mint the tray HICON from the same bytes.
+pub(crate) fn hicon_from_rgba(
+    rgba: &[u8],
+    w: usize,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+    let mut bgra = vec![0u8; w * w * 4];
+    for y in 0..w {
+        let sy = w - 1 - y; // bottom-up
+        for x in 0..w {
+            let si = (sy * w + x) * 4;
+            let di = (y * w + x) * 4;
+            bgra[di] = rgba[si + 2];
+            bgra[di + 1] = rgba[si + 1];
+            bgra[di + 2] = rgba[si];
+            bgra[di + 3] = rgba[si + 3];
+        }
+    }
+    let mrow = (w + 31) / 32 * 4;
+    let mut mask = vec![0u8; mrow * w]; // bit set = transparent pixel
+    for y in 0..w {
+        let sy = w - 1 - y;
+        for x in 0..w {
+            if rgba[(sy * w + x) * 4 + 3] < 128 {
+                mask[y * mrow + x / 8] |= 1 << (7 - x % 8);
+            }
+        }
+    }
+    unsafe {
+        let color = CreateBitmap(w as i32, w as i32, 1, 32, Some(bgra.as_ptr() as *const _));
+        let and = CreateBitmap(w as i32, w as i32, 1, 1, Some(mask.as_ptr() as *const _));
+        if color.is_invalid() || and.is_invalid() {
+            if !color.is_invalid() { let _ = DeleteObject(color); }
+            if !and.is_invalid() { let _ = DeleteObject(and); }
+            return None;
+        }
+        let ii = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: HBITMAP(and.0),
+            hbmColor: HBITMAP(color.0),
+        };
+        let ic = CreateIconIndirect(&ii);
+        let _ = DeleteObject(color);
+        let _ = DeleteObject(and);
+        ic.ok()
+    }
+}
+
+/// Tray-icon pixels: the gauge at 16 px, same bin the window icon uses.
+pub(crate) const TRAY_ICON_RGBA: &[u8] = include_bytes!("../assets/icon-16-rgba.bin");
 /// Runs once per window from fix_hwnd(); WM_SETICON returns the previous HICON,
 /// which we DestroyIcon, so re-entry stays leak-free.
 fn set_win_icons(h: windows::Win32::Foundation::HWND) {
@@ -1397,51 +1492,6 @@ fn set_win_icons(h: windows::Win32::Foundation::HWND) {
     const BIN48: &[u8] = include_bytes!("../assets/icon-48-rgba.bin");
     const BIN64: &[u8] = include_bytes!("../assets/icon-64-rgba.bin");
 
-    // RGBA8 top-down -> HICON via 32bpp BGRA bottom-up DIB + 1bpp AND mask from alpha
-    fn hicon_from_rgba(rgba: &[u8], w: usize) -> Option<HICON> {
-        let mut bgra = vec![0u8; w * w * 4];
-        for y in 0..w {
-            let sy = w - 1 - y; // bottom-up
-            for x in 0..w {
-                let si = (sy * w + x) * 4;
-                let di = (y * w + x) * 4;
-                bgra[di] = rgba[si + 2];
-                bgra[di + 1] = rgba[si + 1];
-                bgra[di + 2] = rgba[si];
-                bgra[di + 3] = rgba[si + 3];
-            }
-        }
-        let mrow = (w + 31) / 32 * 4;
-        let mut mask = vec![0u8; mrow * w]; // bit set = transparent pixel
-        for y in 0..w {
-            let sy = w - 1 - y;
-            for x in 0..w {
-                if rgba[(sy * w + x) * 4 + 3] < 128 {
-                    mask[y * mrow + x / 8] |= 1 << (7 - x % 8);
-                }
-            }
-        }
-        unsafe {
-            let color = CreateBitmap(w as i32, w as i32, 1, 32, Some(bgra.as_ptr() as *const _));
-            let and = CreateBitmap(w as i32, w as i32, 1, 1, Some(mask.as_ptr() as *const _));
-            if color.is_invalid() || and.is_invalid() {
-                if !color.is_invalid() { let _ = DeleteObject(color); }
-                if !and.is_invalid() { let _ = DeleteObject(and); }
-                return None;
-            }
-            let ii = ICONINFO {
-                fIcon: BOOL(1),
-                xHotspot: 0,
-                yHotspot: 0,
-                hbmMask: HBITMAP(and.0),
-                hbmColor: HBITMAP(color.0),
-            };
-            let ic = CreateIconIndirect(&ii);
-            let _ = DeleteObject(color);
-            let _ = DeleteObject(and);
-            ic.ok()
-        }
-    }
     // pick the asset closest to each system icon metric (no blurry rescaling)
     unsafe {
         let pick = |want: i32, base: usize| -> (&'static [u8], usize) {
@@ -1551,6 +1601,7 @@ fn main() -> eframe::Result {
         // ask for sRGB-free default config; alpha comes from the surface, not the config
         ..Default::default()
     };
+    tray::spawn(); // gauge icon in the notification area from launch on
     eframe::run_native(
         "Memory Saver",
         opts,
