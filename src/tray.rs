@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, GetWindowTextW,
     GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    ShowWindow, TrackPopupMenu, TranslateMessage, WNDCLASSEXW, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, HWND_MESSAGE, MF_STRING, MSG, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
+    ShowWindow, TrackPopupMenu, TranslateMessage, WNDCLASSEXW, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, HWND_MESSAGE, MF_STRING, MSG,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WINDOW_STYLE,
 };
 
 const WM_TRAY: u32 = 0x8000 + 1; // WM_APP + 1
@@ -124,11 +125,14 @@ pub fn spawn() {
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_TRAY => {
-            match lp.0 as u32 {
-                NIN_SELECT | WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
-                    show_windows()
-                }
-                WM_RBUTTONUP => tray_menu(h),
+            // NOTIFYICON_VERSION_4 packs the event into LOWORD(lParam) and the
+            // cursor X into HIWORD — matching the whole dword (the original
+            // bug) made real clicks invisible; only synthetic 0x400 matched.
+            // v4 events: NIN_SELECT (left), WM_CONTEXTMENU (right).
+            // Legacy fallbacks: the raw mouse messages, also in LOWORD.
+            match (lp.0 & 0xFFFF) as u32 {
+                NIN_SELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_windows(),
+                WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(h),
                 _ => {}
             }
             LRESULT(0)
